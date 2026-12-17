@@ -233,6 +233,12 @@ static esp_err_t nvs_set_pending_resource(const char *path)
     return err;
 }
 
+static bool spiffs_path_exists(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
 static esp_err_t replace_resource_file(const char *relative_path)
 {
     char target[OTA_RESOURCE_PATH_MAX + sizeof(SPIFFS_MOUNT_POINT) + 2];
@@ -242,7 +248,7 @@ static esp_err_t replace_resource_file(const char *relative_path)
     esp_err_t err = nvs_set_pending_resource(target);
     if (err != ESP_OK) return err;
 
-    bool had_old = access(target, F_OK) == 0;
+    bool had_old = spiffs_path_exists(target);
     if (had_old && rename(target, OTA_RESOURCE_OLD_PATH) != 0) {
         nvs_set_pending_resource(NULL);
         return ESP_FAIL;
@@ -667,6 +673,11 @@ esp_err_t ota_update_start_resources(aura_ota_status_cb_t callback, void *ctx)
     return ota_update_start_mode(callback, ctx, true);
 }
 
+esp_err_t ota_update_start_resources_only(aura_ota_status_cb_t callback, void *ctx)
+{
+    return ota_update_start_resources(callback, ctx);
+}
+
 esp_err_t ota_update_run_blocking(aura_ota_status_cb_t callback, void *ctx,
                                   bool resources_only)
 {
@@ -694,7 +705,7 @@ void ota_update_recover_resources(void)
         nvs_close(nvs);
     }
 
-    if (target[0] && access(OTA_RESOURCE_OLD_PATH, F_OK) == 0) {
+    if (target[0] && spiffs_path_exists(OTA_RESOURCE_OLD_PATH)) {
         /* A pending marker means the replacement was not committed.  Always
          * prefer the backed-up file, even if a partial target exists. */
         unlink(target);
@@ -726,4 +737,18 @@ bool ota_update_running_app_pending_verify(void)
     esp_ota_img_states_t state;
     return esp_ota_get_state_partition(running, &state) == ESP_OK &&
            state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+const char *ota_update_state_string(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    esp_err_t err = esp_ota_get_state_partition(running, &state);
+    if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_NOT_FOUND) return "unsupported";
+    if (err != ESP_OK) return "undefined";
+    switch (state) {
+        case ESP_OTA_IMG_VALID:          return "valid";
+        case ESP_OTA_IMG_PENDING_VERIFY: return "pending_verify";
+        default:                         return "undefined";
+    }
 }

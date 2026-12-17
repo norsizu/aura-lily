@@ -265,6 +265,10 @@ static const uint16_t font8x12_degree[8] =
 static const uint16_t font8x12_minus[8] =
     {0x040,0x040,0x040,0x040,0x040,0x000,0x000,0x000};
 
+// / (slash)
+static const uint16_t font8x12_slash[8] =
+    {0x600,0x300,0x180,0x0C0,0x060,0x030,0x018,0x00C};
+
 // space
 static const uint16_t font8x12_space[8] =
     {0x000,0x000,0x000,0x000,0x000,0x000,0x000,0x000};
@@ -274,6 +278,7 @@ static const uint16_t *large_char_data(char c)
     if (c >= '0' && c <= '9') return font8x12_digits[c - '0'];
     if (c == ':') return font8x12_colon;
     if (c == '.') return font8x12_period;
+    if (c == '/') return font8x12_slash;
     if (c == '-') return font8x12_minus;
     // 用 * 代表 ° 度
     if (c == '*') return font8x12_degree;
@@ -484,13 +489,19 @@ static uint32_t utf8_decode(const char *s, int *bytes_consumed)
     if (c < 0x80) {
         *bytes_consumed = 1;
         return c;
-    } else if ((c & 0xE0) == 0xC0) {
+    } else if ((c & 0xE0) == 0xC0 &&
+               ((uint8_t)s[1] & 0xC0) == 0x80) {
         *bytes_consumed = 2;
         return ((c & 0x1F) << 6) | (s[1] & 0x3F);
-    } else if ((c & 0xF0) == 0xE0) {
+    } else if ((c & 0xF0) == 0xE0 &&
+               ((uint8_t)s[1] & 0xC0) == 0x80 &&
+               ((uint8_t)s[2] & 0xC0) == 0x80) {
         *bytes_consumed = 3;
         return ((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
-    } else if ((c & 0xF8) == 0xF0) {
+    } else if ((c & 0xF8) == 0xF0 &&
+               ((uint8_t)s[1] & 0xC0) == 0x80 &&
+               ((uint8_t)s[2] & 0xC0) == 0x80 &&
+               ((uint8_t)s[3] & 0xC0) == 0x80) {
         *bytes_consumed = 4;
         return ((c & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
     }
@@ -515,12 +526,16 @@ void font_draw_utf8(uint8_t *buf, int buf_w, int x, int y, const char *utf8_str,
                 cx += 12;
             }
         } else {
-            /* CJK: 16×16 */
-            int idx = cn_find((uint16_t)cp);
+            /* CJK / Unicode: 16×16 */
+            int idx = (cp <= 0xFFFFu) ? cn_find((uint16_t)cp) : -1;
             if (punctuation16_draw(buf, buf_w, cx, y, cp, color)) {
                 /* Draw common dialogue punctuation with readable low-res shapes. */
             } else if (idx >= 0) {
                 cn16_draw(buf, buf_w, cx, y, idx, color);
+            } else if (cp >= 0xFF01u && cp <= 0xFF5Eu && s_ascii_bitmap) {
+                ascii16_draw(buf, buf_w, cx + 4, y, (uint8_t)(cp - 0xFEE0u), color);
+            } else if (cp == 0x2212u && s_ascii_bitmap) {
+                ascii16_draw(buf, buf_w, cx + 4, y, '-', color);
             } else {
                 missing16_draw(buf, buf_w, cx, y, color);
             }

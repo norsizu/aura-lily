@@ -15,6 +15,9 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "cJSON.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 #include <sys/time.h>
@@ -39,6 +42,10 @@ static bool s_sta_autoconnect_enabled = true;
 static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
 static httpd_handle_t s_prov_httpd = NULL;
+static volatile bool s_captive_dns_running = false;
+static int s_captive_dns_sock = -1;
+static TaskHandle_t s_captive_dns_task = NULL;
+static wifi_ps_type_t s_wifi_ps_mode = WIFI_PS_MIN_MODEM;
 static char s_prov_ssid[32] = {0};
 static const char *s_prov_url = "http://192.168.4.1";
 static wifi_err_reason_t s_last_disconnect_reason = WIFI_REASON_UNSPECIFIED;
@@ -78,6 +85,22 @@ static bool wifi_valid_server_uri(const char *uri)
     return strncmp(uri, "ws://", 5) == 0 || strncmp(uri, "wss://", 6) == 0;
 }
 
+#define PROVISION_INTRO \
+    "<p>连接到设备热点后，选择附近 <strong>2.4GHz Wi-Fi</strong>（暂不支持 5GHz），填写本地 Aura Lily 网关地址，设备会自动重启并连接。</p>"
+#define PROVISION_SERVER_FIELD \
+    "<div class='field'>" \
+    "<label for='server_uri'>Aura Lily 网关 WebSocket 地址</label>" \
+    "<input id='server_uri' placeholder='ws://你的电脑IP:8787/ws'>" \
+    "</div>"
+#define PROVISION_GATEWAY_NOTE \
+    "<div class='muted'>ESP32 不能使用 127.0.0.1；本地部署请填写电脑的局域网或 Tailscale IP。</div>"
+#define PROVISION_STATUS_GATEWAY_JS \
+    "if(data.server_uri){document.getElementById('server_uri').value=data.server_uri; lines.push('当前网关：'+data.server_uri);}"
+#define PROVISION_SAVE_BODY \
+    "body:JSON.stringify({ssid:document.getElementById('ssid').value,password:document.getElementById('password').value,server_uri:document.getElementById('server_uri').value})});"
+#define PROVISION_SELECT_OK_MSG "'已选择 '+ssid+'，设备即将重启并连接。'"
+#define PROVISION_SAVE_OK_MSG "'已保存，设备即将重启并连接 Wi-Fi。'"
+
 static const char *PROVISION_HTML =
     "<!doctype html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -109,19 +132,17 @@ static const char *PROVISION_HTML =
     "</style></head>"
     "<body><main>"
     "<h2>Aura Wi-Fi 配网</h2>"
-    "<p>连接到设备热点后，选择附近 Wi-Fi，填写本地 Aura Lily 网关地址，设备会自动重启并连接。</p>"
+    PROVISION_INTRO
     "<div class='field'>"
-    "<label for='ssid'>Wi-Fi 名称</label>"
-    "<input id='ssid' placeholder='点击下方列表选择，或手动输入 SSID'>"
+    "<label for='ssid'>Wi-Fi 名称（仅支持 2.4GHz Wi-Fi）</label>"
+    "<input id='ssid' placeholder='点击下方列表选择，或手动输入 2.4GHz SSID'>"
+    "<div class='muted' style='margin-top:6px'>提示：暂不支持 5GHz Wi-Fi；若搜不到热点，请关闭路由器双频合一或选用 2.4G 频段。</div>"
     "</div>"
     "<div class='field'>"
     "<label for='password'>Wi-Fi 密码</label>"
     "<input id='password' type='password' placeholder='输入密码'>"
     "</div>"
-    "<div class='field'>"
-    "<label for='server_uri'>Aura Lily 网关 WebSocket 地址</label>"
-    "<input id='server_uri' placeholder='ws://你的电脑IP:8787/ws'>"
-    "</div>"
+    PROVISION_SERVER_FIELD
     "<label class='check'><input id='showpass' type='checkbox' onchange='togglePass()'>显示密码，避免输错</label>"
     "<div class='row'>"
     "<button class='secondary' onclick='scan()'>扫描附近 Wi-Fi</button>"
@@ -131,7 +152,7 @@ static const char *PROVISION_HTML =
     "<div id='saved'></div>"
     "<div id='saved_networks'></div>"
     "<div id='networks'></div>"
-    "<div class='muted'>ESP32 不能使用 127.0.0.1；本地部署请填写电脑的局域网或 Tailscale IP。</div>"
+    PROVISION_GATEWAY_NOTE
     "</main>"
     "<script>"
     "function setMsg(t){document.getElementById('msg').textContent=t||''}"
@@ -142,7 +163,7 @@ static const char *PROVISION_HTML =
     "setMsg('正在切换到 '+ssid+'...');"
     "const res=await fetch('/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot:slot})});"
     "const data=await res.json().catch(()=>({ok:false,error:'bad_json'}));"
-    "setMsg(data.ok?'已选择 '+ssid+'，设备即将重启并连接。':'切换失败：'+(data.error||'unknown'));"
+    "setMsg(data.ok?" PROVISION_SELECT_OK_MSG ":'切换失败：'+(data.error||'unknown'));"
     "}"
     "async function loadStatus(){"
     "const res=await fetch('/status');"
@@ -154,7 +175,7 @@ static const char *PROVISION_HTML =
     "lines.push('已保存 Wi-Fi（点击即可切换）：');"
     "data.saved_networks.forEach(n=>{const b=document.createElement('button'); b.type='button'; b.textContent=(n.preferred?'当前：':'切换到：')+n.ssid; b.onclick=()=>selectSaved(n.slot,n.ssid); savedWrap.appendChild(b);});"
     "}else if(data.saved_ssids&&data.saved_ssids.length){lines.push('已保存 Wi-Fi：'+data.saved_ssids.join('、'));}"
-    "if(data.server_uri){document.getElementById('server_uri').value=data.server_uri; lines.push('当前网关：'+data.server_uri);}"
+    PROVISION_STATUS_GATEWAY_JS
     "if(data.last_error) lines.push('上次失败原因：'+data.last_error);"
     "setSaved(lines.join('  '));"
     "}"
@@ -175,9 +196,9 @@ static const char *PROVISION_HTML =
     "async function save(){"
     "setMsg('正在保存...');"
     "const res=await fetch('/configure',{method:'POST',headers:{'Content-Type':'application/json'},"
-    "body:JSON.stringify({ssid:document.getElementById('ssid').value,password:document.getElementById('password').value,server_uri:document.getElementById('server_uri').value})});"
+    PROVISION_SAVE_BODY
     "const data=await res.json().catch(()=>({ok:false,error:'bad_json'}));"
-    "setMsg(data.ok?'已保存，设备即将重启并连接 Wi-Fi。':'保存失败：'+(data.error||'unknown'));"
+    "setMsg(data.ok?" PROVISION_SAVE_OK_MSG ":'保存失败：'+(data.error||'unknown'));"
     "}"
     "loadStatus();"
     "scan();"
@@ -265,7 +286,9 @@ static esp_err_t provisioning_root_get(httpd_req_t *req)
 
 static esp_err_t provisioning_status_get(httpd_req_t *req)
 {
+#if !AURA_MULTI_TENANT_AUTH
     char server_uri[AURA_WS_URI_MAX_LEN] = {0};
+#endif
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         httpd_resp_set_status(req, "500 Internal Server Error");
@@ -274,11 +297,13 @@ static esp_err_t provisioning_status_get(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddStringToObject(root, "ssid", s_prov_ssid);
     cJSON_AddStringToObject(root, "url", s_prov_url);
+#if !AURA_MULTI_TENANT_AUTH
     if (wifi_manager_load_server_uri(server_uri, sizeof(server_uri)) == ESP_OK) {
         cJSON_AddStringToObject(root, "server_uri", server_uri);
     } else {
         cJSON_AddStringToObject(root, "server_uri", WS_URI_DEFAULT);
     }
+#endif
     cJSON_AddBoolToObject(root, "provisioning", s_provisioning_active);
     cJSON_AddNumberToObject(root, "preferred_slot", wifi_load_preferred_slot());
     cJSON *saved_ssids = cJSON_AddArrayToObject(root, "saved_ssids");
@@ -385,10 +410,14 @@ static esp_err_t provisioning_configure_post(httpd_req_t *req)
 
     const cJSON *ssid = cJSON_GetObjectItem(root, "ssid");
     const cJSON *password = cJSON_GetObjectItem(root, "password");
+#if !AURA_MULTI_TENANT_AUTH
     const cJSON *server_uri = cJSON_GetObjectItem(root, "server_uri");
+#endif
     const char *ssid_str = (ssid && cJSON_IsString(ssid)) ? ssid->valuestring : "";
     const char *pass_str = (password && cJSON_IsString(password)) ? password->valuestring : "";
+#if !AURA_MULTI_TENANT_AUTH
     const char *server_uri_str = (server_uri && cJSON_IsString(server_uri)) ? server_uri->valuestring : "";
+#endif
 
     if (!ssid_str || ssid_str[0] == '\0') {
         cJSON_Delete(root);
@@ -396,16 +425,20 @@ static esp_err_t provisioning_configure_post(httpd_req_t *req)
         return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"missing_ssid\"}");
     }
 
+#if !AURA_MULTI_TENANT_AUTH
     if (server_uri_str && server_uri_str[0] != '\0' && !wifi_valid_server_uri(server_uri_str)) {
         cJSON_Delete(root);
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_server_uri\"}");
     }
+#endif
 
     esp_err_t err = wifi_manager_save_credentials(ssid_str, pass_str);
+#if !AURA_MULTI_TENANT_AUTH
     if (err == ESP_OK && server_uri_str && server_uri_str[0] != '\0') {
         err = wifi_manager_save_server_uri(server_uri_str);
     }
+#endif
     cJSON_Delete(root);
     if (err != ESP_OK) {
         httpd_resp_set_status(req, "500 Internal Server Error");
@@ -416,6 +449,174 @@ static esp_err_t provisioning_configure_post(httpd_req_t *req)
     httpd_resp_sendstr(req, "{\"ok\":true}");
     xTaskCreate(wifi_restart_task, "wifi_restart", 2048, NULL, 3, NULL);
     return ESP_OK;
+}
+
+static esp_err_t captive_redirect_handler(httpd_req_t *req, httpd_err_code_t err)
+{
+    (void)err;
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, "Redirecting to http://192.168.4.1/", HTTPD_RESP_USE_STRLEN);
+}
+
+static int captive_dns_build_reply(const uint8_t *req, int req_len,
+                                   uint8_t *resp, size_t resp_cap)
+{
+    if (!req || !resp || req_len < 17) return -1;
+    if ((req[2] & 0x80u) != 0 || (req[2] & 0x78u) != 0) return -1;
+    uint16_t qdcount = (uint16_t)(((uint16_t)req[4] << 8) | req[5]);
+    if (qdcount == 0) return -1;
+
+    int pos = 12;
+    while (pos < req_len) {
+        uint8_t label_len = req[pos];
+        if (label_len == 0) {
+            pos++;
+            break;
+        }
+        if ((label_len & 0xC0u) != 0) {
+            if (pos + 2 > req_len) return -1;
+            pos += 2;
+            break;
+        }
+        if (label_len > 63 || pos + 1 + label_len >= req_len) {
+            return -1;
+        }
+        pos += 1 + label_len;
+    }
+    if (pos + 4 > req_len) return -1;
+
+    uint16_t qtype = (uint16_t)(((uint16_t)req[pos] << 8) | req[pos + 1]);
+    uint16_t qclass = (uint16_t)(((uint16_t)req[pos + 2] << 8) | req[pos + 3]);
+    int q_end = pos + 4;
+    bool want_a = (qclass == 1) && (qtype == 1 || qtype == 255);
+    size_t needed = (size_t)q_end + (want_a ? 16u : 0u);
+    if (needed > resp_cap) return -1;
+
+    memcpy(resp, req, (size_t)q_end);
+    resp[2] = (uint8_t)(0x84u | (req[2] & 0x01u));
+    resp[3] = 0x00u;
+    resp[4] = 0x00u;
+    resp[5] = 0x01u;
+    resp[6] = 0x00u;
+    resp[7] = want_a ? 0x01u : 0x00u;
+    resp[8] = 0x00u;
+    resp[9] = 0x00u;
+    resp[10] = 0x00u;
+    resp[11] = 0x00u;
+
+    if (want_a) {
+        uint8_t *ans = resp + q_end;
+        ans[0] = 0xC0u;
+        ans[1] = 0x0Cu;
+        ans[2] = 0x00u;
+        ans[3] = 0x01u;
+        ans[4] = 0x00u;
+        ans[5] = 0x01u;
+        ans[6] = 0x00u;
+        ans[7] = 0x00u;
+        ans[8] = 0x00u;
+        ans[9] = 0x3Cu;
+        ans[10] = 0x00u;
+        ans[11] = 0x04u;
+        ans[12] = 192u;
+        ans[13] = 168u;
+        ans[14] = 4u;
+        ans[15] = 1u;
+    }
+    return (int)needed;
+}
+
+static void captive_dns_task(void *arg)
+{
+    (void)arg;
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        ESP_LOGW(TAG, "Captive DNS socket failed: errno=%d", errno);
+        s_captive_dns_running = false;
+        s_captive_dns_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    int reuse = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct timeval tv = {
+        .tv_sec = 0,
+        .tv_usec = 500000,
+    };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(53),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        ESP_LOGW(TAG, "Captive DNS bind :53 failed: errno=%d", errno);
+        close(sock);
+        s_captive_dns_running = false;
+        s_captive_dns_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    s_captive_dns_sock = sock;
+    ESP_LOGI(TAG, "Captive DNS server started on UDP :53");
+
+    uint8_t req[256];
+    uint8_t resp[300];
+    while (s_captive_dns_running && s_provisioning_active) {
+        struct sockaddr_in client = {0};
+        socklen_t client_len = sizeof(client);
+        int len = recvfrom(sock, req, sizeof(req), 0,
+                           (struct sockaddr *)&client, &client_len);
+        if (len < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                continue;
+            }
+            if (s_captive_dns_running) {
+                ESP_LOGW(TAG, "Captive DNS recvfrom error: errno=%d", errno);
+            }
+            break;
+        }
+        int resp_len = captive_dns_build_reply(req, len, resp, sizeof(resp));
+        if (resp_len > 0) {
+            sendto(sock, resp, (size_t)resp_len, 0,
+                   (struct sockaddr *)&client, client_len);
+        }
+    }
+
+    s_captive_dns_sock = -1;
+    close(sock);
+    ESP_LOGI(TAG, "Captive DNS server stopped");
+    s_captive_dns_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void wifi_stop_captive_dns(void)
+{
+    s_captive_dns_running = false;
+    for (int waited = 0; s_captive_dns_task != NULL && waited < 700; waited += 50) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (s_captive_dns_sock >= 0) {
+        close(s_captive_dns_sock);
+        s_captive_dns_sock = -1;
+    }
+}
+
+static void wifi_start_captive_dns(void)
+{
+    wifi_stop_captive_dns();
+    s_captive_dns_running = true;
+    if (xTaskCreate(captive_dns_task, "captive_dns", 4096, NULL, 3,
+                    &s_captive_dns_task) != pdPASS) {
+        s_captive_dns_running = false;
+        s_captive_dns_task = NULL;
+        ESP_LOGW(TAG, "Failed to start captive DNS task");
+    }
 }
 
 static esp_err_t wifi_start_provisioning_httpd(void)
@@ -468,6 +669,7 @@ static esp_err_t wifi_start_provisioning_httpd(void)
     httpd_register_uri_handler(s_prov_httpd, &scan);
     httpd_register_uri_handler(s_prov_httpd, &configure);
     httpd_register_uri_handler(s_prov_httpd, &select_saved);
+    httpd_register_err_handler(s_prov_httpd, HTTPD_404_NOT_FOUND, captive_redirect_handler);
     return ESP_OK;
 }
 
@@ -730,11 +932,28 @@ esp_err_t wifi_manager_connect(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     s_sta_autoconnect_enabled = true;
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
+    s_wifi_ps_mode = WIFI_PS_MIN_MODEM;
     s_wifi_started = true;
 
     ESP_LOGI(TAG, "WiFi connecting to: %s", wifi_cfg.sta.ssid);
     return ESP_OK;
+}
+
+void wifi_manager_set_power_save_mode(wifi_ps_type_t mode)
+{
+    if (!s_wifi_started || mode == s_wifi_ps_mode) {
+        return;
+    }
+    if (esp_wifi_set_ps(mode) == ESP_OK) {
+        s_wifi_ps_mode = mode;
+        ESP_LOGI(TAG, "WiFi power save mode -> %d", (int)mode);
+    }
+}
+
+wifi_ps_type_t wifi_manager_get_power_save_mode(void)
+{
+    return s_wifi_ps_mode;
 }
 
 bool wifi_manager_is_connected(void)
@@ -986,8 +1205,10 @@ esp_err_t wifi_manager_start_provisioning(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start provisioning HTTP server: 0x%x", err);
         s_provisioning_active = false;
+        wifi_stop_captive_dns();
         return err;
     }
+    wifi_start_captive_dns();
 
     ESP_LOGW(TAG, "Provisioning AP started: SSID=%s URL=%s", s_prov_ssid, s_prov_url);
     return ESP_OK;
@@ -995,14 +1216,16 @@ esp_err_t wifi_manager_start_provisioning(void)
 
 void wifi_manager_stop_provisioning(void)
 {
+    bool was_provisioning = s_provisioning_active;
+    s_provisioning_active = false;
+    wifi_stop_captive_dns();
     if (s_prov_httpd) {
         httpd_stop(s_prov_httpd);
         s_prov_httpd = NULL;
     }
-    if (s_provisioning_active) {
+    if (was_provisioning) {
         esp_wifi_set_mode(WIFI_MODE_STA);
     }
-    s_provisioning_active = false;
     s_sta_autoconnect_enabled = true;
 }
 

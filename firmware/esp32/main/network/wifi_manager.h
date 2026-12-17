@@ -4,11 +4,14 @@
 #pragma once
 #include <stdbool.h>
 #include "esp_err.h"
+#include "esp_wifi_types.h"
 
 esp_err_t wifi_manager_init(void);
 esp_err_t wifi_manager_connect(void);
 bool wifi_manager_is_connected(void);
 int wifi_manager_get_rssi(void);  // 返回 RSSI 值
+void wifi_manager_set_power_save_mode(wifi_ps_type_t mode);
+wifi_ps_type_t wifi_manager_get_power_save_mode(void);
 bool wifi_manager_has_credentials(void);
 esp_err_t wifi_manager_save_credentials(const char *ssid, const char *password);
 bool wifi_manager_get_saved_ssid(int slot, char *ssid, size_t ssid_len);

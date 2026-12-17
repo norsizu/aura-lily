@@ -73,7 +73,7 @@
 // PWR 是板载电源管理按键，不作为普通 ESP32 GPIO 读取。
 
 // ── 音频 ──────────────────────────────────────────────
-#define AURA_DEFAULT_OUTPUT_VOLUME 75   // 开机默认音量，TTS/提示音/音乐共用
+#define AURA_DEFAULT_OUTPUT_VOLUME 35   // 开机默认音量，TTS/提示音/音乐共用
 
 // ── FreeRTOS 任务优先级与栈 ───────────────────────────
 #define TASK_DISPLAY_PRIO     3
@@ -100,11 +100,15 @@
 #ifndef CONFIG_AURA_WS_URI_DEFAULT
 #define CONFIG_AURA_WS_URI_DEFAULT ""
 #endif
+#ifndef AURA_MULTI_TENANT_AUTH
+#define AURA_MULTI_TENANT_AUTH 0
+#endif
 #define AURA_WS_URI_MAX_LEN 160
 #define WS_URI_DEFAULT    CONFIG_AURA_WS_URI_DEFAULT
 #define HEARTBEAT_INTERVAL_MS  30000
 #define AURA_PROTOCOL_VERSION  1
 #define AURA_DEVICE_NAME       "aura-esp32"
+#define AURA_DEVICE_VARIANT    "rlcd-4.2"
 #define AURA_DEVICE_AUTH_TOKEN ""
 #define AURA_SERVER_VAD_DEFAULT false
 #define AURA_DEVICE_PUBLIC_IP_LOOKUP 1
@@ -119,7 +123,7 @@
 #endif
 #define AURA_OTA_MANIFEST_URL CONFIG_AURA_OTA_MANIFEST_URL
 #define AURA_OTA_RESOURCES_MANIFEST_URL CONFIG_AURA_OTA_RESOURCES_MANIFEST_URL
-#define AURA_ASSETS_VERSION "0.19.0"
+#define AURA_ASSETS_VERSION "0.20.0"
 
 // ── Atlas 九宫格 ─────────────────────────────────────
 #define ATLAS_COLS       3

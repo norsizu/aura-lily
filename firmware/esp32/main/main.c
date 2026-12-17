@@ -8,19 +8,26 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 #include <time.h>
 #include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_app_desc.h"
+#include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_psram.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#ifdef CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 #include "driver/i2c.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
@@ -35,6 +42,7 @@
 #include "wifi_manager.h"
 #include "net_discovery.h"
 #include "ws_client.h"
+#include "network/file_server.h"
 #include "ota_update.h"
 #include "shtc3.h"
 #include "battery.h"
@@ -43,6 +51,7 @@
 #include "buttons.h"
 #include "layout.h"
 #include "font.h"
+#include "panels.h"
 #include "state_helpers.h"
 #include "messages.h"
 #include "esp_spiffs.h"
@@ -60,6 +69,14 @@
  * ═══════════════════════════════════════════════════════ */
 #define MIC_LOOPBACK_TEST  0
 
+#ifndef AURA_DITHER_TEST_FIRMWARE
+#define AURA_DITHER_TEST_FIRMWARE 0
+#endif
+
+#ifndef AURA_PANEL_TEST_FIRMWARE
+#define AURA_PANEL_TEST_FIRMWARE 0
+#endif
+
 static const char *TAG = "aura_main";
 
 // 全局事件组
@@ -67,6 +84,13 @@ EventGroupHandle_t g_event_group;
 #define EVT_WIFI_CONNECTED  BIT0
 #define EVT_WS_CONNECTED    BIT1
 #define EVT_DISPLAY_READY   BIT2
+#define EVT_OTA_FRAME_FLUSHED BIT3
+
+/* A bit alone coalesces status updates while the slow RLCD is flushing.
+ * Sequence counters let the display notice an update that arrived during a
+ * flush without ever blocking the OTA network task. */
+static volatile uint32_t s_ota_frame_requested_seq;
+static volatile uint32_t s_ota_frame_flushed_seq;
 
 // 全局状态
 aura_state_t g_state = {0};
@@ -74,6 +98,7 @@ aura_state_t g_state = {0};
 // SPEAKING 超时定时器
 static esp_timer_handle_t s_speak_timer = NULL;
 static int64_t s_wake_resume_after_ms = 0;  /* 播报结束后的唤醒词恢复冷却时间 */
+static volatile bool s_wake_i2s_suspended = false;
 static bool s_ignore_listening_release = false;
 static int s_output_volume = AURA_DEFAULT_OUTPUT_VOLUME;
 static volatile bool s_audio_ready = false;
@@ -82,6 +107,7 @@ static uint32_t s_continuous_session_turns = 0;
 static int64_t s_continuous_session_started_ms = 0;
 
 static void ui_set_dialogue(const char *text, int ttl_ticks);
+static void audio_apply_output_volume(int volume);
 
 static void continuous_session_begin(void)
 {
@@ -103,22 +129,47 @@ static void continuous_session_end(void)
 /* ── 主菜单弹窗状态 (display_task / input_task 共享) ─────────────── */
 static volatile bool s_menu_open = false;
 static volatile int  s_menu_sel  = 0;
+static volatile bool s_store_menu_open = false;
+static volatile int  s_store_menu_sel  = 0;
+static volatile bool s_settings_menu_open = false;
+static volatile int  s_settings_menu_sel  = 0;
 static volatile bool s_volume_menu_open = false;
 static volatile int  s_volume_menu_sel  = 0;
+static volatile bool s_sleep_menu_open = false;
+static volatile int  s_sleep_menu_sel  = 0;
 static volatile bool s_wifi_menu_open = false;
 static volatile int  s_wifi_menu_sel  = 0;
+static volatile bool s_music_menu_open = false;
+static volatile int  s_music_menu_sel  = 0;
+static volatile bool s_music_folder_menu_open = false;
+static volatile int  s_music_folder_menu_sel  = 0;
+static volatile bool s_music_ui_open   = false;
+static volatile int  s_music_list_sel  = 0;
+static int           s_music_last_playing_idx = -1;
+static int64_t       s_music_cursor_touched_ms = 0;
+static int  s_music_folder_page = 0;
+static char s_selected_music_folder[64] = {0};
 static volatile bool s_wifi_manager_ready = false;
-static volatile bool s_ota_manual_requested = false;
+
+/* ── Wi-Fi 文件传输 & 远程 UI 控制状态 ──────────────────────────── */
+static volatile bool s_file_transfer_open = false;
+static volatile bool s_file_transfer_busy_warn = false;
+static int64_t s_file_transfer_busy_warn_until_ms = 0;
+static bool s_ws_paused_for_transfer = false;
+static volatile bool s_ws_ever_initialized = false;
+static QueueHandle_t s_ui_ctrl_queue = NULL;
+static volatile bool s_pending_open_file_transfer = false;
 
 /* ── 服装店 / 衣柜 状态 ─────────────────────────────────────────── */
 static bool s_shop_open      = false;
 static int  s_shop_sel       = 0;       /* 0-5: shop item index           */
-static int  s_shop_saved_outfit = 0;    /* restore on exit without buying */
 static bool s_dessert_open   = false;
 static int  s_dessert_sel    = 0;
 
 static bool s_wardrobe_open  = false;
 static int  s_wardrobe_sel   = 0;       /* currently selected owned outfit */
+static bool s_about_open     = false;
+static volatile int64_t s_wifi_manual_reconnect_until_ms = 0;
 
 /* ── 换衣帘幕动画 ───────────────────────────────────────────────── */
 static int  s_curtain_tick   = 0;       /* 0=off, 1-6=close, 7-12=open */
@@ -207,9 +258,6 @@ static const i18n_text_t T_BUY_OK         = {{ "购买成功！已穿上~", "Bou
 static const i18n_text_t T_NOT_ENOUGH     = {{ "余额不够哦 >_<", "Not enough balance.", "残高が足りません" }};
 static const i18n_text_t T_AUTO_SLEEPWEAR = {{ "夜深了，换上睡衣~", "Getting late, pajama time~", "夜だから、パジャマに着替えるね" }};
 static const i18n_text_t T_AUTO_DAYWEAR   = {{ "今天穿这套怎么样？", "How about this outfit today?", "今日はこの服にしたよ" }};
-static const i18n_text_t T_PAUSED         = {{ "已暂停", "Paused", "一時停止" }};
-static const i18n_text_t T_RESUMED        = {{ "继续播放", "Resumed", "再開しました" }};
-static const i18n_text_t T_STOPPED        = {{ "已停止播放", "Stopped", "停止しました" }};
 static const i18n_text_t T_HEARD_WAKE     = {{ "听到豆豆，请说...", "I heard you. Please speak.", "聞こえました。話してください" }};
 static const i18n_text_t T_CANCELLED      = {{ "已取消", "Cancelled", "キャンセルしました" }};
 static const i18n_text_t T_CHANGING       = {{ "换装中", "Changing", "着替え中" }};
@@ -226,24 +274,51 @@ static const i18n_text_t T_AGENT_REPLYING = {{ "回复中", "Replying", "返信�
 static const i18n_text_t T_LANGUAGE_TITLE = {{ "语言", "Language", "言語" }};
 
 static const i18n_text_t T_MENU_TITLE     = {{ "菜单", "Menu", "メニュー" }};
-static const i18n_text_t T_MENU_SHOP      = {{ "服装店", "Shop", "お店" }};
-static const i18n_text_t T_MENU_WARDROBE  = {{ "衣柜", "Wardrobe", "衣装" }};
-static const i18n_text_t T_MENU_DESSERT   = {{ "甜品", "Dessert", "おやつ" }};
-static const i18n_text_t T_MENU_VOLUME    = {{ "音量", "Volume", "音量" }};
+static const i18n_text_t T_MENU_STORE     = {{ "商店", "Shop", "お店" }};
+static const i18n_text_t T_MENU_CLOTHES   = {{ "服装店", "Outfits", "服屋" }};
+static const i18n_text_t T_MENU_DESSERT   = {{ "甜品店", "Dessert", "おやつ屋" }};
+static const i18n_text_t T_MENU_WARDROBE  = {{ "衣柜", "Closet", "衣装" }};
+static const i18n_text_t T_MENU_MUSIC     = {{ "音乐", "Music", "音楽" }};
+static const i18n_text_t T_MENU_TRANSFER  = {{ "文件管理", "Files", "ファイル" }};
+static const i18n_text_t T_MENU_SETTINGS  = {{ "设置", "Setup", "設定" }};
+static const i18n_text_t T_MENU_VOLUME    = {{ "音量", "Vol", "音量" }};
+static const i18n_text_t T_MENU_SLEEP     = {{ "休眠", "Sleep", "休止" }};
 /* 语言项三语固定用英文，保证任何语种下都能找到换语言入口 */
 static const i18n_text_t T_MENU_LANGUAGE  = {{ "Language", "Language", "Language" }};
 static const i18n_text_t T_MENU_WIFI      = {{ "Wi-Fi", "Wi-Fi", "Wi-Fi" }};
 static const i18n_text_t T_MENU_UPDATE    = {{ "系统更新", "Update", "更新" }};
+static const i18n_text_t T_MENU_ABOUT     = {{ "关于作者", "About", "作者について" }};
 static const i18n_text_t T_MENU_BACK      = {{ "返回", "Back", "戻る" }};
+static const i18n_text_t T_DOCK_FOOTER    = {{ "右键切换  左键进入  长按退出", "Right next  Left OK  Hold exit", "右:切替  左:決定  長押し:終了" }};
+static const i18n_text_t T_SETTINGS_FOOTER = {{ "右键切换  左键进入  长按返回", "Right next  Left OK  Hold back", "右:切替  左:決定  長押し:戻る" }};
+static const i18n_text_t T_SETTINGS_CONNECTED = {{ "已连接", "Online", "接続済" }};
+static const i18n_text_t T_SETTINGS_OFFLINE   = {{ "未连接", "Offline", "未接続" }};
+static const i18n_text_t T_SETTINGS_CHECK     = {{ "检查更新", "Check OTA", "更新確認" }};
+static const i18n_text_t T_SETTINGS_VIEW      = {{ "查看详情", "View QR", "詳細表示" }};
+static const i18n_text_t T_SETTINGS_LANG_VAL  = {{ "中文", "English", "日本語" }};
+static const i18n_text_t T_TRANSFER_START_ERR = {{ "文件服务启动失败", "File server failed", "転送起動失敗" }};
 
 static const i18n_text_t T_VOLUME_DOWN    = {{ "音量 -", "Vol -", "音量 -" }};
 static const i18n_text_t T_VOLUME_UP      = {{ "音量 +", "Vol +", "音量 +" }};
 static const i18n_text_t T_VOLUME_LABEL   = {{ "音量", "Volume", "音量" }};
+static const i18n_text_t T_SLEEP_LABEL    = {{ "休眠时间", "Sleep timer", "休止時間" }};
+static const i18n_text_t T_MUSIC_TITLE    = {{ "音乐播放", "Music", "音楽" }};
+static const i18n_text_t T_MUSIC_PLAY     = {{ "播放音乐", "Play", "再生" }};
+static const i18n_text_t T_MUSIC_PAUSE    = {{ "暂停播放", "Pause", "一時停止" }};
+static const i18n_text_t T_MUSIC_RESUME   = {{ "继续播放", "Resume", "再開" }};
+static const i18n_text_t T_MUSIC_NEXT     = {{ "下一首", "Next", "次の曲" }};
+static const i18n_text_t T_MUSIC_PREV     = {{ "上一首", "Previous", "前の曲" }};
+static const i18n_text_t T_MUSIC_STOP     = {{ "停止播放", "Stop", "停止" }};
+static const i18n_text_t T_MUSIC_FOLDERS  = {{ "选择目录", "Folders", "フォルダ" }};
+static const i18n_text_t T_MUSIC_ALL      = {{ "全部", "All", "すべて" }};
+static const i18n_text_t T_MUSIC_NO_FILES = {{ "未找到音频文件", "No audio files", "音楽ファイルなし" }};
+static const i18n_text_t T_MUSIC_NO_SD    = {{ "未检测到 SD 卡", "SD card not ready", "SDカード未接続" }};
+static const i18n_text_t T_MUSIC_NEXT_PG  = {{ "下一页 >", "Next >", "次へ >" }};
 static const i18n_text_t T_WIFI_ACTION_RECONNECT = {{ "重新连接", "Reconnect", "再接続" }};
 static const i18n_text_t T_WIFI_ACTION_SETUP     = {{ "添加网络", "Add network", "ネットワーク追加" }};
 static const i18n_text_t T_OTA_CHECKING           = {{ "正在检查更新", "Checking for updates", "更新を確認中" }};
-static const i18n_text_t T_OTA_RESOURCES          = {{ "正在更新资源", "Updating resources", "素材を更新中" }};
-static const i18n_text_t T_OTA_APP                = {{ "正在更新系统", "Updating system", "システム更新中" }};
+static const i18n_text_t T_OTA_RESOURCES          = {{ "资源更新中", "Resources", "素材更新中" }};
+static const i18n_text_t T_OTA_APP                = {{ "更新中", "Updating", "更新中" }};
 static const i18n_text_t T_OTA_VERIFYING          = {{ "正在校验更新", "Verifying update", "更新を検証中" }};
 static const i18n_text_t T_OTA_CURRENT            = {{ "已经是最新版本", "Already up to date", "最新バージョンです" }};
 static const i18n_text_t T_OTA_RESTARTING         = {{ "更新完成，即将重启", "Updated. Restarting", "更新完了。再起動します" }};
@@ -251,7 +326,7 @@ static const i18n_text_t T_OTA_FAILED             = {{ "更新失败，请稍后
 static const i18n_text_t T_OTA_BUSY               = {{ "更新正在进行", "Update in progress", "更新中です" }};
 
 static const i18n_text_t T_SHOP_TITLE      = {{ "服装商店", "Shop", "お店" }};
-static const i18n_text_t T_SHOP_CURRENCY   = {{ "金币", "coins", "コイン" }};
+static const i18n_text_t T_SHOP_CURRENCY   = {{ "金币", "coin", "コイン" }};
 static const i18n_text_t T_SHOP_OWNED      = {{ "已拥有", "Owned", "所持" }};
 static const i18n_text_t T_SHOP_NEW        = {{ "新品", "New", "新作" }};
 static const i18n_text_t T_SHOP_PRICE      = {{ "价格", "Price", "価格" }};
@@ -264,6 +339,7 @@ static const i18n_text_t T_SHOP_SHORT      = {{ "还差", "Need", "不足" }};
 static const i18n_text_t T_SHOP_NOT_ENOUGH = {{ "余额不足", "Not enough", "不足" }};
 static const i18n_text_t T_SHOP_WEAR       = {{ "穿上", "Wear", "着る" }};
 static const i18n_text_t T_SHOP_BUY        = {{ "购买", "Buy", "買う" }};
+static const i18n_text_t T_SHOP_PENDING    = {{ "结算中...", "Processing...", "処理中..." }};
 static const i18n_text_t T_SHOP_FOOTER     = {{ "右键翻页  左键确认  长按退出", "Right next  Left OK  Hold back", "右:次  左:決定  長押し:戻る" }};
 
 static const i18n_text_t T_WARDROBE_TITLE    = {{ "我的衣柜", "Wardrobe", "衣装" }};
@@ -272,6 +348,7 @@ static const i18n_text_t T_WARDROBE_WEARABLE = {{ "可穿戴", "Ready", "着用�
 static const i18n_text_t T_WARDROBE_SOURCE   = {{ "来源", "Source", "入手" }};
 static const i18n_text_t T_WARDROBE_HOME     = {{ "衣柜", "Closet", "衣装" }};
 static const i18n_text_t T_WARDROBE_FOOTER   = {{ "右键换衣  左键穿上  长按返回", "Right next  Left wear  Hold back", "右:次  左:着る  長押し:戻る" }};
+static const i18n_text_t T_ABOUT_FOOTER      = {{ "KEY/BOOT 返回", "KEY/BOOT back", "KEY/BOOT 戻る" }};
 
 typedef struct {
     int outfit_idx;
@@ -280,8 +357,8 @@ typedef struct {
     const char *tag[LANGUAGE_COUNT];
 } shop_item_t;
 static const shop_item_t s_shop_catalog[SHOP_ITEM_COUNT] = {
-    { 3, { "休闲装1", "Casual A",  "カジュアルA" }, 50, { "日常", "Daily",   "日常" } },
-    { 4, { "职业装", "Professional",  "仕事着" }, 60, { "工作", "Work",   "仕事" } },
+    { 3, { "休闲装",  "Casual",     "カジュアル" }, 50, { "日常", "Daily",   "日常" } },
+    { 4, { "职业装",  "Professional", "仕事着" }, 60, { "通勤", "Work",    "仕事" } },
     { 5, { "冬装",   "Winter",     "冬服" },       70, { "保暖", "Warm",    "あったか" } },
     { 6, { "旗袍",   "Qipao",      "チャイナ" },   80, { "优雅", "Elegant", "優雅" } },
     { 7, { "马面裙", "Mamian",     "馬面裙" },     80, { "古风", "Classic", "古風" } },
@@ -299,10 +376,10 @@ typedef struct {
 static const dessert_item_t s_dessert_catalog[DESSERT_ITEM_COUNT] = {
     { "pudding", { "焦糖布丁", "Caramel pudding", "カスタードプリン" }, 8,
       { "饱腹+8 心情+3\n压力-1 能量+5", "Sat+8 Mood+3\nStress-1 Energy+5", "満腹+8 気分+3\nストレス-1 元気+5" } },
-    { "dorayaki", { "红豆铜锣烧", "Red bean dorayaki", "どら焼き" }, 10,
-      { "饱腹+11 心情+7\n压力-3 能量+2", "Sat+11 Mood+7\nStress-3 Energy+2", "満腹+11 気分+7\nストレス-3 元気+2" } },
     { "ice_cream", { "云朵冰淇淋", "Cloud ice cream", "雲のアイス" }, 12,
       { "饱腹+5 心情+12\n压力-8 能量-1", "Sat+5 Mood+12\nStress-8 Energy-1", "満腹+5 気分+12\nストレス-8 元気-1" } },
+    { "dorayaki", { "红豆铜锣烧", "Red bean dorayaki", "どら焼き" }, 10,
+      { "饱腹+11 心情+7\n压力-3 能量+2", "Sat+11 Mood+7\nStress-3 Energy+2", "満腹+11 気分+7\nストレス-3 元気+2" } },
     { "matcha_parfait", { "抹茶芭菲", "Matcha parfait", "抹茶パフェ" }, 15,
       { "饱腹+15 心情+6\n压力-4 能量+6", "Sat+15 Mood+6\nStress-4 Energy+6", "満腹+15 気分+6\nストレス-4 元気+6" } },
     { "strawberry_cake", { "草莓蛋糕", "Strawberry cake", "いちごケーキ" }, 18,
@@ -416,6 +493,40 @@ static void ui_language_load(void)
     g_state.ui_language = (int)s_ui_language;
 }
 
+bool aura_ui_set_language_from_server(const char *language)
+{
+    aura_language_t selected = AURA_LANG_ZH;
+    const char *normalized = "zh";
+    if (language && strcmp(language, "en") == 0) {
+        selected = AURA_LANG_EN;
+        normalized = "en";
+    } else if (language && strcmp(language, "ja") == 0) {
+        selected = AURA_LANG_JA;
+        normalized = "ja";
+    } else if (!language || strcmp(language, "zh") != 0) {
+        return false;
+    }
+    s_ui_language = selected;
+    g_state.ui_language = (int)selected;
+    ui_language_save();
+    ws_client_set_language(normalized);
+    aura_ui_reset_idle_surface();
+    aura_ui_mark_dirty();
+    return true;
+}
+
+bool aura_ui_set_output_volume_from_server(int volume)
+{
+    if (volume < 0 || volume > 100) return false;
+    audio_apply_output_volume(volume);
+    return true;
+}
+
+int aura_ui_output_volume_from_server(void)
+{
+    return s_output_volume;
+}
+
 static bool language_select_confirm(void)
 {
     int sel = (int)s_language_sel;
@@ -511,8 +622,8 @@ static int normalize_unlocked_outfit(int current)
  * 只在切换选中项时重新随机，避免逐帧抖动。 */
 static int preview_pose_roll(void)
 {
-    /* 权重: 高兴7(x3) 傲娇8(x3) 倾听2(x1) 倾听3(x1) */
-    static const int pool[] = { 7, 7, 7, 8, 8, 8, 2, 3 };
+    /* 权重: 高兴7(x3) 傲娇1(x3) 倾听2(x1) 倾听3(x1) — 避开超宽 pose 8 防止预览缩放留白 */
+    static const int pool[] = { 7, 7, 7, 1, 1, 1, 2, 3 };
     return pool[esp_random() % (sizeof(pool) / sizeof(pool[0]))];
 }
 
@@ -589,8 +700,8 @@ static void auto_outfit_tick(void)
     int mode = sleepwear ? 1 : 0;
     if (mode == s_auto_outfit_mode) return;
 
-    /* 白天用户今天手动指定过则不自动换；进入睡眠时强制换睡衣，
-     * 不受当天手动服装选择阻止。 */
+    /* 白天用户今天手动指定过则不自动换；夜间强制睡衣优先级更高，
+     * 必须无视当天 pin，避免白天换过衣服后夜里仍不回睡衣。 */
     if (s_outfit_pin_md == md && !sleepwear) {
         s_auto_outfit_mode = mode;
         return;
@@ -630,15 +741,20 @@ static void auto_outfit_tick(void)
 #define PTT_MIN_HOLD_MS            600   /* 按住说话：不足 600ms 松开视为误触，取消发送 */
 #define PTT_MIN_RECORD_MS          300   /* 开始录音后过快松手视为取消，避免空 ASR 报错 */
 #define PTT_START_TONE_TIMEOUT_MS  1500  /* 等待开始音完整播放，避免录音静音流抢占 I2S TX */
+
+/* Hands-free continuation is deliberately local-VAD guarded.  The normal
+ * server_vad capability is false on RLCD, so an automatic next turn must not
+ * leave the microphone open until the 30 s hard cap when the user is silent. */
 #define CONTINUOUS_VAD_SILENCE_THRESHOLD 220
 #define CONTINUOUS_VAD_SPEECH_START_RMS  280
 #define CONTINUOUS_VAD_SPEECH_START_PEAK 1200
 #define CONTINUOUS_VAD_MIN_SPEECH_MS      240
+#define CONTINUOUS_VAD_ECHO_GUARD_MS      180
 #define CONTINUOUS_VAD_SILENCE_MS         2000
-#define CONTINUOUS_VAD_NO_SPEECH_MS       4500
-#define CONTINUOUS_VAD_MAX_RECORD_MS      30000
-#define CONTINUOUS_SESSION_MAX_MS         (10 * 60 * 1000)
-#define CONTINUOUS_SESSION_MAX_TURNS      20
+#define CONTINUOUS_VAD_NO_SPEECH_MS      2500
+#define CONTINUOUS_VAD_MAX_RECORD_MS    30000
+#define CONTINUOUS_SESSION_MAX_MS       (10 * 60 * 1000)
+#define CONTINUOUS_SESSION_MAX_TURNS   20
 #define DIALOGUE_PAGE_TICKS        36
 
 #define OPUS_FRAME_SAMPLES 960
@@ -647,24 +763,86 @@ static void auto_outfit_tick(void)
 #define PCM_UPLOAD_START_RETRY_LOG_MS 500
 #define PCM_UPLOAD_DRAIN_TIMEOUT_MS 2500
 
+#define MENU_MAX_OPTIONS 12
+
 typedef enum {
     /* v0.1: 白日梦(Quest)暂不上菜单，底层 minigame 代码保留 */
-    MAIN_MENU_SHOP = 0,
+    MAIN_MENU_STORE = 0,
     MAIN_MENU_WARDROBE,
-    MAIN_MENU_DESSERT,
-    MAIN_MENU_VOLUME,
-    MAIN_MENU_LANGUAGE,
-    MAIN_MENU_WIFI,
-    MAIN_MENU_UPDATE,
+    MAIN_MENU_MUSIC,
+    MAIN_MENU_FILE_TRANSFER,
+    MAIN_MENU_SETTINGS,
     MAIN_MENU_COUNT,
 } main_menu_item_t;
 
 typedef enum {
+    STORE_MENU_CLOTHES = 0,
+    STORE_MENU_DESSERT,
+    STORE_MENU_COUNT,
+} store_menu_item_t;
+
+typedef enum {
+    SETTINGS_MENU_VOLUME = 0,
+    SETTINGS_MENU_SLEEP,
+    SETTINGS_MENU_LANGUAGE,
+    SETTINGS_MENU_WIFI,
+    SETTINGS_MENU_UPDATE,
+    SETTINGS_MENU_ABOUT,
+    SETTINGS_MENU_COUNT,
+} settings_menu_item_t;
+
+static char s_settings_card_values[SETTINGS_MENU_COUNT][24];
+
+typedef enum {
+    MUSIC_MENU_PLAY_PAUSE = 0,
+    MUSIC_MENU_NEXT,
+    MUSIC_MENU_PREV,
+    MUSIC_MENU_MODE,
+    MUSIC_MENU_FOLDER,
+    MUSIC_MENU_STOP,
+    MUSIC_MENU_BACK,
+    MUSIC_MENU_COUNT,
+} music_menu_item_t;
+
+static char s_music_mode_label[36];
+static char s_music_folder_label[76];
+#define MUSIC_FOLDER_MAX_ITEMS 25
+#define MUSIC_FOLDER_PAGE_SIZE 8
+static char s_music_folder_items[MUSIC_FOLDER_MAX_ITEMS][64];
+static int  s_music_folder_total = 0;
+static char s_music_folder_menu_labels[MUSIC_FOLDER_PAGE_SIZE + 2][72];
+static char s_music_folder_menu_targets[MUSIC_FOLDER_PAGE_SIZE + 2][64];
+static int  s_music_folder_menu_count = 0;
+static bool s_music_folder_has_next_page = false;
+
+typedef enum {
     VOLUME_MENU_DOWN = 0,
     VOLUME_MENU_UP,
-    VOLUME_MENU_BACK,
     VOLUME_MENU_COUNT,
 } volume_menu_item_t;
+
+enum {
+    SLEEP_MENU_DEEP_SLEEP = 0,
+    SLEEP_MENU_SCREEN_TIMEOUT,
+    SLEEP_MENU_COUNT,
+};
+
+typedef enum {
+    DEEP_SLEEP_OFF = 0,
+    DEEP_SLEEP_22_07,
+    DEEP_SLEEP_23_07,
+    DEEP_SLEEP_2330_0730,
+    DEEP_SLEEP_00_08,
+    DEEP_SLEEP_ALWAYS_BTN,
+    DEEP_SLEEP_SCHEDULE_COUNT,
+} deep_sleep_schedule_t;
+
+static const int s_sleep_menu_minutes[] = {1, 5, 10, 15, 30, 60};
+static volatile deep_sleep_schedule_t s_deep_sleep_sched = DEEP_SLEEP_OFF;
+#ifdef CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t s_pm_cpu_lock = NULL;
+static bool s_pm_cpu_lock_held = false;
+#endif
 
 typedef enum {
     WIFI_MENU_SLOT_1 = 0,
@@ -889,6 +1067,11 @@ static pcm_upload_session_t s_pcm_upload = {0};
 static volatile bool s_pcm_upload_failed = false;
 
 static void pcm_upload_abort(void);
+
+static bool pcm_upload_is_busy(void)
+{
+    return s_pcm_upload.running;
+}
 
 static bool pcm_upload_take_failure(void)
 {
@@ -1232,28 +1415,451 @@ static void ui_set_agent_panel(bool visible, int progress,
     aura_ui_set_agent_panel(visible, progress, title, status);
 }
 
+static void close_all_menus(void)
+{
+    s_menu_open = false;
+    s_about_open = false;
+    s_store_menu_open = false;
+    s_settings_menu_open = false;
+    s_volume_menu_open = false;
+    s_sleep_menu_open = false;
+    s_wifi_menu_open = false;
+    s_music_menu_open = false;
+    s_music_folder_menu_open = false;
+    s_shop_open = false;
+    s_wardrobe_open = false;
+    s_dessert_open = false;
+}
+
 static void get_menu_labels(const char **header, const char *opts[], int *count)
 {
     if (header) *header = tr_text(&T_MENU_TITLE);
     if (!opts || !count) return;
-    opts[MAIN_MENU_SHOP] = tr_text(&T_MENU_SHOP);
+    opts[MAIN_MENU_STORE] = tr_text(&T_MENU_STORE);
     opts[MAIN_MENU_WARDROBE] = tr_text(&T_MENU_WARDROBE);
-    opts[MAIN_MENU_DESSERT] = tr_text(&T_MENU_DESSERT);
-    opts[MAIN_MENU_VOLUME] = tr_text(&T_MENU_VOLUME);
-    opts[MAIN_MENU_LANGUAGE] = tr_text(&T_MENU_LANGUAGE);
-    opts[MAIN_MENU_WIFI] = tr_text(&T_MENU_WIFI);
-    opts[MAIN_MENU_UPDATE] = tr_text(&T_MENU_UPDATE);
+    opts[MAIN_MENU_MUSIC] = tr_text(&T_MENU_MUSIC);
+    opts[MAIN_MENU_FILE_TRANSFER] = tr_text(&T_MENU_TRANSFER);
+    opts[MAIN_MENU_SETTINGS] = tr_text(&T_MENU_SETTINGS);
     *count = MAIN_MENU_COUNT;
 }
 
-static void get_volume_menu_labels(const char **header, const char *opts[], int *count)
+static void draw_store_hub_screen(uint8_t *graybuf, int coins)
 {
-    if (header) *header = tr_text(&T_VOLUME_LABEL);
+    char clothes_sub[32];
+    int owned = unlocked_outfit_count();
+    int total = renderer_get_outfit_count();
+    if (s_ui_language == AURA_LANG_EN) {
+        snprintf(clothes_sub, sizeof(clothes_sub), "Owned %d/%d", owned, total);
+    } else if (s_ui_language == AURA_LANG_JA) {
+        snprintf(clothes_sub, sizeof(clothes_sub), "所持 %d/%d", owned, total);
+    } else {
+        snprintf(clothes_sub, sizeof(clothes_sub), "已拥有 %d/%d 套", owned, total);
+    }
+
+    const char *dessert_sub = (s_ui_language == AURA_LANG_EN) ? "6 Treats · +Mood" :
+                              (s_ui_language == AURA_LANG_JA) ? "6種 · 気分UP" : "6 款甜品 · 减压";
+    const char *enter_label = (s_ui_language == AURA_LANG_EN) ? "KEY Enter" :
+                              (s_ui_language == AURA_LANG_JA) ? "KEYで入る" : "左键进入";
+    const char *switch_label = (s_ui_language == AURA_LANG_EN) ? "BOOT Next" :
+                               (s_ui_language == AURA_LANG_JA) ? "BOOT切替" : "右键切换";
+
+    mg_draw_store_hub(graybuf, (int)s_store_menu_sel, coins,
+                      tr_text(&T_MENU_STORE), tr_text(&T_SHOP_CURRENCY),
+                      tr_text(&T_MENU_CLOTHES), clothes_sub,
+                      tr_text(&T_MENU_DESSERT), dessert_sub,
+                      enter_label, switch_label,
+                      tr_text(&T_SETTINGS_FOOTER));
+}
+
+static void get_settings_grid_items(const char *titles[SETTINGS_MENU_COUNT],
+                                    const char *values[SETTINGS_MENU_COUNT])
+{
+    titles[SETTINGS_MENU_VOLUME] = tr_text(&T_MENU_VOLUME);
+    titles[SETTINGS_MENU_SLEEP] = tr_text(&T_MENU_SLEEP);
+    titles[SETTINGS_MENU_LANGUAGE] = tr_text(&T_MENU_LANGUAGE);
+    titles[SETTINGS_MENU_WIFI] = tr_text(&T_MENU_WIFI);
+    titles[SETTINGS_MENU_UPDATE] = tr_text(&T_MENU_UPDATE);
+    titles[SETTINGS_MENU_ABOUT] = tr_text(&T_MENU_ABOUT);
+
+    snprintf(s_settings_card_values[SETTINGS_MENU_VOLUME],
+             sizeof(s_settings_card_values[SETTINGS_MENU_VOLUME]),
+             "%d%%", s_output_volume);
+    int sleep_min = aura_ui_get_sleep_timeout_minutes();
+    if (s_deep_sleep_sched != DEEP_SLEEP_OFF) {
+        const char *short_lbl = NULL;
+        switch (s_deep_sleep_sched) {
+            case DEEP_SLEEP_22_07: short_lbl = "22:00-07:00"; break;
+            case DEEP_SLEEP_23_07: short_lbl = "23:00-07:00"; break;
+            case DEEP_SLEEP_2330_0730: short_lbl = "23:30-07:30"; break;
+            case DEEP_SLEEP_00_08: short_lbl = "00:00-08:00"; break;
+            case DEEP_SLEEP_ALWAYS_BTN:
+                short_lbl = (s_ui_language == AURA_LANG_EN) ? "Btn only" :
+                            (s_ui_language == AURA_LANG_JA) ? "ボタンのみ" : "仅按键唤醒";
+                break;
+            default: short_lbl = ""; break;
+        }
+        strlcpy(s_settings_card_values[SETTINGS_MENU_SLEEP], short_lbl,
+                sizeof(s_settings_card_values[SETTINGS_MENU_SLEEP]));
+    } else if (s_ui_language == AURA_LANG_EN) {
+        snprintf(s_settings_card_values[SETTINGS_MENU_SLEEP],
+                 sizeof(s_settings_card_values[SETTINGS_MENU_SLEEP]),
+                 "%d min", sleep_min);
+    } else {
+        snprintf(s_settings_card_values[SETTINGS_MENU_SLEEP],
+                 sizeof(s_settings_card_values[SETTINGS_MENU_SLEEP]),
+                 "%d 分钟", sleep_min);
+    }
+    strlcpy(s_settings_card_values[SETTINGS_MENU_LANGUAGE],
+            tr_text(&T_SETTINGS_LANG_VAL),
+            sizeof(s_settings_card_values[SETTINGS_MENU_LANGUAGE]));
+    strlcpy(s_settings_card_values[SETTINGS_MENU_WIFI],
+            wifi_manager_is_connected() ? tr_text(&T_SETTINGS_CONNECTED)
+                                        : tr_text(&T_SETTINGS_OFFLINE),
+            sizeof(s_settings_card_values[SETTINGS_MENU_WIFI]));
+    strlcpy(s_settings_card_values[SETTINGS_MENU_UPDATE],
+            tr_text(&T_SETTINGS_CHECK),
+            sizeof(s_settings_card_values[SETTINGS_MENU_UPDATE]));
+    strlcpy(s_settings_card_values[SETTINGS_MENU_ABOUT],
+            tr_text(&T_SETTINGS_VIEW),
+            sizeof(s_settings_card_values[SETTINGS_MENU_ABOUT]));
+
+    for (int i = 0; i < SETTINGS_MENU_COUNT; i++) {
+        values[i] = s_settings_card_values[i];
+    }
+}
+
+static void get_music_menu_labels(const char **header, const char *opts[], int *count)
+{
+    if (header) *header = tr_text(&T_MUSIC_TITLE);
     if (!opts || !count) return;
-    opts[VOLUME_MENU_DOWN] = tr_text(&T_VOLUME_DOWN);
-    opts[VOLUME_MENU_UP] = tr_text(&T_VOLUME_UP);
-    opts[VOLUME_MENU_BACK] = tr_text(&T_MENU_BACK);
-    *count = VOLUME_MENU_COUNT;
+
+    music_player_status_t st = {0};
+    music_player_get_status(&st);
+    music_mode_t mode = music_player_get_mode();
+
+    if (!st.active) {
+        opts[MUSIC_MENU_PLAY_PAUSE] = tr_text(&T_MUSIC_PLAY);
+    } else if (st.paused) {
+        opts[MUSIC_MENU_PLAY_PAUSE] = tr_text(&T_MUSIC_RESUME);
+    } else {
+        opts[MUSIC_MENU_PLAY_PAUSE] = tr_text(&T_MUSIC_PAUSE);
+    }
+    opts[MUSIC_MENU_NEXT] = tr_text(&T_MUSIC_NEXT);
+    opts[MUSIC_MENU_PREV] = tr_text(&T_MUSIC_PREV);
+
+    const char *mode_txt = NULL;
+    if (s_ui_language == AURA_LANG_EN) {
+        mode_txt = (mode == MUSIC_MODE_SHUFFLE) ? "Mode: Shuffle" :
+                   (mode == MUSIC_MODE_REPEAT_ONE) ? "Mode: Repeat 1" : "Mode: Seq";
+    } else if (s_ui_language == AURA_LANG_JA) {
+        mode_txt = (mode == MUSIC_MODE_SHUFFLE) ? "順: ランダム" :
+                   (mode == MUSIC_MODE_REPEAT_ONE) ? "順: 1曲" : "順: 順番";
+    } else {
+        mode_txt = (mode == MUSIC_MODE_SHUFFLE) ? "模式: 随机" :
+                   (mode == MUSIC_MODE_REPEAT_ONE) ? "模式: 单曲" : "模式: 顺序";
+    }
+    snprintf(s_music_mode_label, sizeof(s_music_mode_label), "%s", mode_txt);
+    opts[MUSIC_MENU_MODE] = s_music_mode_label;
+
+    const char *active_folder = st.active ? st.folder : s_selected_music_folder;
+    const char *folder_disp = (active_folder && active_folder[0]) ? active_folder : tr_text(&T_MUSIC_ALL);
+    if (s_ui_language == AURA_LANG_EN) {
+        snprintf(s_music_folder_label, sizeof(s_music_folder_label), "Dir: %.24s", folder_disp);
+    } else if (s_ui_language == AURA_LANG_JA) {
+        snprintf(s_music_folder_label, sizeof(s_music_folder_label), "DIR: %.24s", folder_disp);
+    } else {
+        snprintf(s_music_folder_label, sizeof(s_music_folder_label), "目录: %.24s", folder_disp);
+    }
+    opts[MUSIC_MENU_FOLDER] = s_music_folder_label;
+
+    opts[MUSIC_MENU_STOP] = tr_text(&T_MUSIC_STOP);
+    opts[MUSIC_MENU_BACK] = tr_text(&T_MENU_BACK);
+    *count = MUSIC_MENU_COUNT;
+}
+
+static void refresh_music_folder_list(void)
+{
+    char raw[MUSIC_FOLDER_MAX_ITEMS][64] = {{0}};
+    int raw_count = music_player_list_folders(raw, MUSIC_FOLDER_MAX_ITEMS);
+
+    s_music_folder_items[0][0] = '\0'; /* index 0 = All */
+    s_music_folder_total = 1;
+    for (int i = 0; i < raw_count && s_music_folder_total < MUSIC_FOLDER_MAX_ITEMS; i++) {
+        if (raw[i][0] == '\0') continue;
+        bool dup = false;
+        for (int j = 1; j < s_music_folder_total; j++) {
+            if (strcmp(s_music_folder_items[j], raw[i]) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            strlcpy(s_music_folder_items[s_music_folder_total], raw[i],
+                    sizeof(s_music_folder_items[s_music_folder_total]));
+            s_music_folder_total++;
+        }
+    }
+    s_music_folder_page = 0;
+}
+
+static void get_music_folder_menu_labels(const char **header, const char *opts[], int *count)
+{
+    if (header) *header = tr_text(&T_MUSIC_FOLDERS);
+    if (!opts || !count) return;
+
+    music_player_status_t st = {0};
+    music_player_get_status(&st);
+    const char *active_folder = st.active ? st.folder : s_selected_music_folder;
+
+    int start = s_music_folder_page * MUSIC_FOLDER_PAGE_SIZE;
+    if (start >= s_music_folder_total) {
+        s_music_folder_page = 0;
+        start = 0;
+    }
+    int end = start + MUSIC_FOLDER_PAGE_SIZE;
+    if (end > s_music_folder_total) end = s_music_folder_total;
+    s_music_folder_has_next_page = (end < s_music_folder_total);
+
+    int out_idx = 0;
+    for (int i = start; i < end; i++) {
+        const char *target = s_music_folder_items[i];
+        const char *disp = (target[0] != '\0') ? target : tr_text(&T_MUSIC_ALL);
+        bool selected = (active_folder && strcmp(active_folder, target) == 0);
+        strlcpy(s_music_folder_menu_targets[out_idx], target,
+                sizeof(s_music_folder_menu_targets[out_idx]));
+        snprintf(s_music_folder_menu_labels[out_idx],
+                 sizeof(s_music_folder_menu_labels[out_idx]),
+                 "%s%s", disp, selected ? " *" : "");
+        opts[out_idx] = s_music_folder_menu_labels[out_idx];
+        out_idx++;
+    }
+    if (s_music_folder_has_next_page) {
+        s_music_folder_menu_targets[out_idx][0] = '\0';
+        opts[out_idx] = tr_text(&T_MUSIC_NEXT_PG);
+        out_idx++;
+    }
+    s_music_folder_menu_targets[out_idx][0] = '\0';
+    opts[out_idx] = tr_text(&T_MENU_BACK);
+    out_idx++;
+    s_music_folder_menu_count = out_idx;
+    *count = out_idx;
+}
+
+static const char *deep_sleep_schedule_short_label(deep_sleep_schedule_t sched)
+{
+    switch (sched) {
+        case DEEP_SLEEP_22_07: return "22:00-07:00";
+        case DEEP_SLEEP_23_07: return "23:00-07:00";
+        case DEEP_SLEEP_2330_0730: return "23:30-07:30";
+        case DEEP_SLEEP_00_08: return "00:00-08:00";
+        case DEEP_SLEEP_ALWAYS_BTN:
+            return (s_ui_language == AURA_LANG_EN) ? "Btn only" :
+                   (s_ui_language == AURA_LANG_JA) ? "ボタンのみ" : "仅按键";
+        case DEEP_SLEEP_OFF:
+        default:
+            return (s_ui_language == AURA_LANG_EN) ? "Off" :
+                   (s_ui_language == AURA_LANG_JA) ? "オフ" : "关闭";
+    }
+}
+
+static bool is_in_deep_sleep_window(deep_sleep_schedule_t sched)
+{
+    if (sched == DEEP_SLEEP_OFF) return false;
+    if (sched == DEEP_SLEEP_ALWAYS_BTN) return true;
+
+    int hour = -1, minute = -1;
+    time_t now = time(NULL);
+    struct tm tinfo;
+    localtime_r(&now, &tinfo);
+    if (tinfo.tm_year > (2024 - 1900)) {
+        hour = tinfo.tm_hour;
+        minute = tinfo.tm_min;
+    } else if (g_state.month > 0 && g_state.day > 0) {
+        hour = g_state.hour;
+        minute = g_state.minute;
+    }
+    if (hour < 0 || hour >= 24 || minute < 0 || minute >= 60) {
+        return false;
+    }
+
+    int cur = hour * 60 + minute;
+    int start_min = 0, end_min = 0;
+    switch (sched) {
+        case DEEP_SLEEP_22_07:     start_min = 22 * 60;      end_min = 7 * 60;      break;
+        case DEEP_SLEEP_23_07:     start_min = 23 * 60;      end_min = 7 * 60;      break;
+        case DEEP_SLEEP_2330_0730: start_min = 23 * 60 + 30; end_min = 7 * 60 + 30; break;
+        case DEEP_SLEEP_00_08:     start_min = 0;            end_min = 8 * 60;      break;
+        default: return false;
+    }
+    if (start_min > end_min) {
+        return cur >= start_min || cur < end_min;
+    }
+    return cur >= start_min && cur < end_min;
+}
+
+static void deep_sleep_schedule_load(void)
+{
+    nvs_handle_t nvs = 0;
+    uint8_t val = (uint8_t)DEEP_SLEEP_OFF;
+    if (nvs_open("companion", NVS_READONLY, &nvs) == ESP_OK) {
+        if (nvs_get_u8(nvs, "deep_sleep", &val) == ESP_OK &&
+            val < (uint8_t)DEEP_SLEEP_SCHEDULE_COUNT) {
+            s_deep_sleep_sched = (deep_sleep_schedule_t)val;
+        }
+        nvs_close(nvs);
+    }
+    ESP_LOGI(TAG, "Deep sleep schedule initialized: %s (%d)",
+             deep_sleep_schedule_short_label(s_deep_sleep_sched),
+             (int)s_deep_sleep_sched);
+}
+
+static void deep_sleep_schedule_save(deep_sleep_schedule_t sched)
+{
+    nvs_handle_t nvs = 0;
+    if (nvs_open("companion", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_set_u8(nvs, "deep_sleep", (uint8_t)sched);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void update_power_save_state(bool deep_sleep_standby, bool high_perf)
+{
+    wifi_ps_type_t desired_ps = high_perf ? WIFI_PS_NONE :
+                                (deep_sleep_standby ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+    wifi_manager_set_power_save_mode(desired_ps);
+
+#ifdef CONFIG_PM_ENABLE
+    if (s_pm_cpu_lock) {
+        if (deep_sleep_standby) {
+            if (s_pm_cpu_lock_held) {
+                esp_pm_lock_release(s_pm_cpu_lock);
+                s_pm_cpu_lock_held = false;
+                ESP_LOGI(TAG, "CPU DFS -> 80 MHz (deep sleep standby)");
+            }
+        } else if (!s_pm_cpu_lock_held) {
+            esp_pm_lock_acquire(s_pm_cpu_lock);
+            s_pm_cpu_lock_held = true;
+            ESP_LOGI(TAG, "CPU DFS -> 240 MHz (active)");
+        }
+    }
+#endif
+}
+
+static void draw_volume_panel_screen(uint8_t *graybuf)
+{
+    mg_draw_volume_panel(graybuf, (int)s_volume_menu_sel, s_output_volume,
+                         tr_text(&T_VOLUME_LABEL),
+                         tr_text(&T_VOLUME_DOWN),
+                         tr_text(&T_VOLUME_UP),
+                         tr_text(&T_SETTINGS_FOOTER));
+}
+
+static void draw_sleep_panel_screen(uint8_t *graybuf)
+{
+    const char *deep_title = (s_ui_language == AURA_LANG_EN) ? "Deep Sleep Window" :
+                             (s_ui_language == AURA_LANG_JA) ? "ディープスリープ" : "深度休眠时段";
+    const char *deep_desc  = (s_ui_language == AURA_LANG_EN) ? "Button wake only" :
+                             (s_ui_language == AURA_LANG_JA) ? "ボタン復帰のみ" : "时段内仅按键唤醒";
+    const char *scr_title  = (s_ui_language == AURA_LANG_EN) ? "Screen Timeout" :
+                             (s_ui_language == AURA_LANG_JA) ? "画面消灯タイマー" : "自动息屏时间";
+    const char *scr_desc   = (s_ui_language == AURA_LANG_EN) ? "Idle lock interval" :
+                             (s_ui_language == AURA_LANG_JA) ? "待機後消灯時間" : "无操作后息屏";
+    const char *cycle_lbl  = (s_ui_language == AURA_LANG_EN) ? "KEY Cycle" :
+                             (s_ui_language == AURA_LANG_JA) ? "KEY切替" : "左键切换";
+    const char *ds_val = deep_sleep_schedule_short_label(s_deep_sleep_sched);
+    char scr_val[24];
+    int cur_min = aura_ui_get_sleep_timeout_minutes();
+    if (s_ui_language == AURA_LANG_EN) {
+        snprintf(scr_val, sizeof(scr_val), "%d min", cur_min);
+    } else if (s_ui_language == AURA_LANG_JA) {
+        snprintf(scr_val, sizeof(scr_val), "%d 分", cur_min);
+    } else {
+        snprintf(scr_val, sizeof(scr_val), "%d 分钟", cur_min);
+    }
+    mg_draw_sleep_panel(graybuf, (int)s_sleep_menu_sel,
+                        tr_text(&T_SLEEP_LABEL),
+                        deep_title, ds_val, deep_desc,
+                        scr_title, scr_val, scr_desc,
+                        cycle_lbl, tr_text(&T_SETTINGS_FOOTER));
+}
+
+static void draw_sheet_menu_screen(uint8_t *graybuf, int sel, const char *title,
+                                   const char *badge, const char *const *opts, int count)
+{
+    mg_draw_sheet_menu(graybuf, sel, title, badge, opts, count,
+                       tr_text(&T_SETTINGS_FOOTER));
+}
+
+static void build_and_draw_music_player(uint8_t *graybuf, const aura_state_t *snapshot,
+                                        const music_player_status_t *mst, uint32_t anim_tick)
+{
+    static char (*s_vis_titles)[160] = NULL;
+    if (!s_vis_titles) {
+        s_vis_titles = heap_caps_calloc(5, 160, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    const char *ptrs[5] = {0};
+    int total = 0;
+    int active_idx = -1;
+    int cursor = (int)s_music_list_sel;
+    const int vis_rows = 4;
+    if (s_vis_titles) {
+        int win_start = cursor - 1;
+        if (win_start < 0) win_start = 0;
+        if (mst->count > vis_rows && win_start + vis_rows > mst->count) {
+            win_start = mst->count - vis_rows;
+        }
+        if (mst->count <= vis_rows) {
+            win_start = 0;
+        }
+        int vis_count = music_player_get_playlist_window(win_start, s_vis_titles, vis_rows,
+                                                         &total, &active_idx);
+        if (total <= 0) {
+            cursor = 0;
+        } else {
+            if (cursor < 0) cursor = 0;
+            if (cursor >= total) cursor = total - 1;
+        }
+        for (int i = 0; i < vis_count && i < vis_rows; i++) {
+            ptrs[i] = s_vis_titles[i];
+        }
+        panels_music_view_t mv = {
+            .active = mst->active,
+            .paused = mst->paused,
+            .title = mst->title,
+            .folder = mst->folder,
+            .index = (mst->count > 0) ? mst->index : active_idx,
+            .count = (mst->count > 0) ? mst->count : total,
+            .mode = (int)mst->mode,
+            .elapsed_ms = mst->elapsed_ms,
+            .duration_ms = mst->duration_ms,
+            .anim_tick = anim_tick,
+            .cursor_index = cursor,
+            .list_start = win_start,
+            .list_count = vis_count,
+            .list_titles = ptrs,
+        };
+        panels_draw_music_now_playing(graybuf, RLCD_WIDTH, RLCD_HEIGHT, snapshot, &mv);
+    } else {
+        panels_music_view_t mv = {
+            .active = mst->active,
+            .paused = mst->paused,
+            .title = mst->title,
+            .folder = mst->folder,
+            .index = mst->index,
+            .count = mst->count,
+            .mode = (int)mst->mode,
+            .elapsed_ms = mst->elapsed_ms,
+            .duration_ms = mst->duration_ms,
+            .anim_tick = anim_tick,
+            .cursor_index = 0,
+            .list_start = 0,
+            .list_count = 0,
+            .list_titles = ptrs,
+        };
+        panels_draw_music_now_playing(graybuf, RLCD_WIDTH, RLCD_HEIGHT, snapshot, &mv);
+    }
 }
 
 static void get_wifi_menu_labels(const char **header, const char *opts[], int *count)
@@ -1263,19 +1869,15 @@ static void get_wifi_menu_labels(const char **header, const char *opts[], int *c
     for (int slot = 0; slot < 2; ++slot) {
         char ssid[33] = {0};
         bool saved = wifi_manager_get_saved_ssid(slot, ssid, sizeof(ssid));
-        if (saved) {
-            /* The row identifies the slot; show the saved SSID itself. */
+        if (s_ui_language == AURA_LANG_EN) {
             snprintf(s_wifi_slot_menu_labels[slot], sizeof(s_wifi_slot_menu_labels[slot]),
-                     "%s", ssid);
-        } else if (s_ui_language == AURA_LANG_EN) {
-            snprintf(s_wifi_slot_menu_labels[slot], sizeof(s_wifi_slot_menu_labels[slot]),
-                     "Wi-Fi %d: Empty", slot + 1);
+                     "Wi-Fi %d: %s", slot + 1, saved ? ssid : "Empty");
         } else if (s_ui_language == AURA_LANG_JA) {
             snprintf(s_wifi_slot_menu_labels[slot], sizeof(s_wifi_slot_menu_labels[slot]),
-                     "Wi-Fi %d: 空き", slot + 1);
+                     "Wi-Fi %d: %s", slot + 1, saved ? ssid : "空き");
         } else {
             snprintf(s_wifi_slot_menu_labels[slot], sizeof(s_wifi_slot_menu_labels[slot]),
-                     "Wi-Fi %d：未保存", slot + 1);
+                     "Wi-Fi %d：%s", slot + 1, saved ? ssid : "未保存");
         }
         opts[slot == 0 ? WIFI_MENU_SLOT_1 : WIFI_MENU_SLOT_2] = s_wifi_slot_menu_labels[slot];
     }
@@ -1285,13 +1887,124 @@ static void get_wifi_menu_labels(const char **header, const char *opts[], int *c
     *count = WIFI_MENU_COUNT;
 }
 
+#if AURA_PANEL_TEST_FIRMWARE
+/* The panel preview keeps the information board as its base layer, but the
+ * existing controls still need a visible way to navigate and start OTA. */
+static void panel_test_draw_status(uint8_t *graybuf, const aura_state_t *state)
+{
+    if (!graybuf || !state || state->dialogue_ticks_left <= 0 ||
+        state->display_text[0] == '\0') {
+        return;
+    }
+
+    const int x = 10;
+    const int y = 216;
+    const int w = RLCD_WIDTH - 20;
+    const int h = 70;
+
+    for (int py = y; py < y + h; ++py) {
+        memset(graybuf + py * RLCD_WIDTH + x, 255, w);
+    }
+    for (int py = y; py < y + h; ++py) {
+        for (int px = x; px < x + w; ++px) {
+            if (py < y + 2 || py >= y + h - 2 ||
+                px < x + 2 || px >= x + w - 2) {
+                graybuf[py * RLCD_WIDTH + px] = 0;
+            }
+        }
+    }
+
+    /* OTA messages are intentionally short; keep the overlay bounded even
+     * if a future status string is longer than the panel can hold. */
+    char text[96];
+    snprintf(text, sizeof(text), "%.90s", state->display_text);
+    font_draw_utf8(graybuf, RLCD_WIDTH, x + 10, y + 12, text, 0);
+}
+
+static void panel_test_draw_controls(uint8_t *graybuf, const aura_state_t *state)
+{
+    if (!graybuf || !state) return;
+    if (state->info_board_visible) {
+        s_menu_open = false;
+        s_volume_menu_open = false;
+        s_sleep_menu_open = false;
+        s_wifi_menu_open = false;
+        return;
+    }
+
+    if (s_menu_open) {
+        if (s_volume_menu_open) {
+            draw_volume_panel_screen(graybuf);
+        } else if (s_sleep_menu_open) {
+            draw_sleep_panel_screen(graybuf);
+        } else if (s_wifi_menu_open) {
+            const char *header = NULL;
+            const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+            int menu_count = 0;
+            get_wifi_menu_labels(&header, menu_opts, &menu_count);
+            draw_sheet_menu_screen(graybuf, (int)s_wifi_menu_sel, header, NULL,
+                                   menu_opts, menu_count);
+        } else if (s_music_folder_menu_open) {
+            const char *header = NULL;
+            const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+            int menu_count = 0;
+            get_music_folder_menu_labels(&header, menu_opts, &menu_count);
+            draw_sheet_menu_screen(graybuf, (int)s_music_folder_menu_sel, header, NULL,
+                                   menu_opts, menu_count);
+        } else if (s_music_menu_open) {
+            const char *header = NULL;
+            const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+            int menu_count = 0;
+            get_music_menu_labels(&header, menu_opts, &menu_count);
+            draw_sheet_menu_screen(graybuf, (int)s_music_menu_sel, header, NULL,
+                                   menu_opts, menu_count);
+        } else if (s_settings_menu_open) {
+            const char *card_titles[SETTINGS_MENU_COUNT] = {0};
+            const char *card_values[SETTINGS_MENU_COUNT] = {0};
+            const esp_app_desc_t *app = esp_app_get_description();
+            const char *ver = (app && app->version[0]) ? app->version : "";
+            get_settings_grid_items(card_titles, card_values);
+            mg_draw_settings_grid(graybuf, (int)s_settings_menu_sel,
+                                  tr_text(&T_MENU_SETTINGS), ver,
+                                  card_titles, card_values, SETTINGS_MENU_COUNT,
+                                  tr_text(&T_SETTINGS_FOOTER));
+        } else if (s_store_menu_open) {
+            draw_store_hub_screen(graybuf, state->coins);
+        } else {
+            const char *header = NULL;
+            const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+            int menu_count = 0;
+            get_menu_labels(&header, menu_opts, &menu_count);
+            mg_draw_bottom_dock(graybuf, (int)s_menu_sel, menu_opts, menu_count,
+                                tr_text(&T_DOCK_FOOTER));
+        }
+        return;
+    }
+
+    panel_test_draw_status(graybuf, state);
+}
+#endif
+
 static void show_wifi_provisioning_dialogue(void)
 {
-    char provision_text[112];
-    snprintf(provision_text, sizeof(provision_text), "%s %s %s",
-             tr_text(&T_WIFI_SETUP),
-             wifi_manager_get_provisioning_ssid(),
-             wifi_manager_get_provisioning_url());
+    char provision_text[160];
+    const char *ssid = wifi_manager_get_provisioning_ssid();
+    const char *url = wifi_manager_get_provisioning_url();
+    const char *ssid_safe = (ssid && ssid[0]) ? ssid : "Aura-XXXXXX";
+    const char *url_safe = (url && url[0]) ? url : "http://192.168.4.1";
+    if (s_ui_language == AURA_LANG_EN) {
+        snprintf(provision_text, sizeof(provision_text),
+                 "%s: join %s, open %s (2.4GHz Wi-Fi)",
+                 tr_text(&T_WIFI_SETUP), ssid_safe, url_safe);
+    } else if (s_ui_language == AURA_LANG_JA) {
+        snprintf(provision_text, sizeof(provision_text),
+                 "%s: %s へ接続し %s を開く (2.4GHz)",
+                 tr_text(&T_WIFI_SETUP), ssid_safe, url_safe);
+    } else {
+        snprintf(provision_text, sizeof(provision_text),
+                 "%s：连热点 %s，打开 %s（仅支持 2.4GHz）",
+                 tr_text(&T_WIFI_SETUP), ssid_safe, url_safe);
+    }
     ui_set_dialogue(provision_text, 600);
 }
 
@@ -1304,6 +2017,7 @@ static void wifi_menu_reconnect(void)
     if (wifi_manager_is_provisioning()) {
         wifi_manager_stop_provisioning();
     }
+    s_wifi_manual_reconnect_until_ms = esp_timer_get_time() / 1000 + 15000;
     esp_err_t err = wifi_manager_connect();
     ui_set_dialogue(err == ESP_OK ? tr_text(&T_WIFI_RECONNECT) : tr_text(&T_WIFI_OFFLINE), 30);
 }
@@ -1314,6 +2028,7 @@ static void wifi_menu_connect_saved_slot(int slot)
         ui_set_dialogue(tr_text(&T_WIFI_STARTING), 20);
         return;
     }
+    s_wifi_manual_reconnect_until_ms = esp_timer_get_time() / 1000 + 15000;
     esp_err_t err = wifi_manager_connect_saved_network(slot);
     ui_set_dialogue(err == ESP_OK ? tr_text(&T_WIFI_RECONNECT) : tr_text(&T_WIFI_OFFLINE), 30);
 }
@@ -1366,39 +2081,125 @@ static void ota_status_changed(aura_ota_status_t status, int progress, void *ctx
     char message[96];
     if (show_progress) {
         snprintf(message, sizeof(message), "%s %d%%", tr_text(text), progress);
-        ui_set_dialogue(message, ttl);
     } else {
-        ui_set_dialogue(tr_text(text), ttl);
+        snprintf(message, sizeof(message), "%s", tr_text(text));
     }
+    ui_set_dialogue(message, ttl);
     aura_ui_mark_dirty();
+    /* Normal redraws remain frozen during OTA. The sequence counter preserves
+     * an update that arrives while the previous RLCD frame is still flushing. */
+    s_ota_frame_requested_seq++;
+    ESP_LOGI(TAG, "OTA UI status=%d progress=%d frame_seq=%u text=%s",
+             (int)status, progress, (unsigned)s_ota_frame_requested_seq,
+             message);
 }
 
-static void start_ota_update_from_menu(void)
+/* Automatic asset catch-up after boot.
+ *
+ * Firmware <= 0.15.43 can only update the application from the public
+ * manifest (the asset bundle moved to the "assets" key, see ota_update.c), so
+ * a device that just took an application update still runs on the old asset
+ * set.  Once per boot, shortly after Wi-Fi is up and the device is idle, fetch
+ * the manifest and apply the asset bundle only.  Silent when nothing is
+ * pending; shows the normal progress text and reboots when a bundle was
+ * installed.  The application is never updated from this path. */
+static bool s_auto_assets_checked;
+#define AUTO_ASSETS_CHECK_AFTER_US (45LL * 1000000LL)
+
+static void ota_auto_assets_status_changed(aura_ota_status_t status, int progress, void *ctx)
 {
-    s_menu_open = false;
-    s_volume_menu_open = false;
-    s_wifi_menu_open = false;
+    if (status == AURA_OTA_CHECKING || status == AURA_OTA_UP_TO_DATE) {
+        /* Nothing to show for a routine check that found the bundle current. */
+        if (status == AURA_OTA_UP_TO_DATE) ws_client_resume_after_ota();
+        ESP_LOGI(TAG, "Auto asset check: status=%d (silent)", (int)status);
+        return;
+    }
+    ota_status_changed(status, progress, ctx);
+}
+
+static void start_ota_update(bool resources_only)
+{
     if (!wifi_manager_is_connected()) {
-        ui_set_dialogue(tr_text(&T_WIFI_OFFLINE), 40);
+        if (!resources_only) ui_set_dialogue(tr_text(&T_WIFI_OFFLINE), 40);
         return;
     }
     if (ota_update_is_running()) {
-        ui_set_dialogue(tr_text(&T_OTA_BUSY), 40);
+        if (!resources_only) ui_set_dialogue(tr_text(&T_OTA_BUSY), 40);
         return;
+    }
+    esp_err_t confirm_err = ota_update_confirm_running_app();
+    if (confirm_err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not confirm running app before OTA: %s (0x%x)",
+                 esp_err_to_name(confirm_err), confirm_err);
+        if (!resources_only) ui_set_dialogue(tr_text(&T_OTA_FAILED), 50);
+        return;
+    }
+    if (resources_only) {
+        /* No status frame hand-off: the check is silent unless a bundle is
+         * actually pending, in which case the progress callback draws. */
+        ws_client_prepare_for_ota();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        esp_err_t err = ota_update_start_resources_only(ota_auto_assets_status_changed, NULL);
+        if (err != ESP_OK) {
+            ws_client_resume_after_ota();
+            ESP_LOGE(TAG, "Could not start asset catch-up task: %s", esp_err_to_name(err));
+        }
+        return;
+    }
+    /* Ask the display task to commit one complete status frame to the panel.
+     * A fixed delay is not sufficient on RLCD: rendering and the physical
+     * full-screen flush are asynchronous to the input task. */
+    ui_set_dialogue(tr_text(&T_OTA_CHECKING), 600);
+    aura_ui_mark_dirty();
+    xEventGroupClearBits(g_event_group, EVT_OTA_FRAME_FLUSHED);
+    s_ota_frame_requested_seq++;
+    EventBits_t frame_bits = xEventGroupWaitBits(
+        g_event_group, EVT_OTA_FRAME_FLUSHED, pdTRUE, pdFALSE,
+        pdMS_TO_TICKS(2500));
+    if ((frame_bits & EVT_OTA_FRAME_FLUSHED) == 0) {
+        ESP_LOGW(TAG, "OTA status frame flush timed out; continuing update");
+    } else {
+        ESP_LOGI(TAG, "OTA status frame committed to display");
     }
     ws_client_prepare_for_ota();
     /* esp_websocket_client_destroy() releases its task asynchronously. */
     vTaskDelay(pdMS_TO_TICKS(1000));
-    /* The network task already owns an internal-RAM stack. Asking it to run
-     * OTA avoids a second contiguous stack allocation at the point where TLS
-     * also needs internal memory. */
-    s_ota_manual_requested = true;
-    ota_status_changed(AURA_OTA_CHECKING, 0, NULL);
+    esp_err_t err = ota_update_start(ota_status_changed, NULL);
+    if (err != ESP_OK) {
+        ws_client_resume_after_ota();
+        ESP_LOGE(TAG, "Could not start OTA task: %s", esp_err_to_name(err));
+        ui_set_dialogue(tr_text(&T_OTA_FAILED), 50);
+    }
+}
+
+static void start_ota_update_from_menu(void)
+{
+    close_all_menus();
+    s_menu_open = false;
+    start_ota_update(false);
+}
+
+/* Called from the IDLE branch of input_task (no menu/shop/wardrobe open). */
+static void auto_assets_update_tick(void)
+{
+    if (s_auto_assets_checked) return;
+    if (s_file_transfer_open || file_server_mode_is_active()) return;
+    if (esp_timer_get_time() < AUTO_ASSETS_CHECK_AFTER_US) return;
+    if (!wifi_manager_is_connected() || ota_update_is_running()) return;
+    if (g_state.ui_mode != AURA_UI_IDLE) return;
+    s_auto_assets_checked = true;
+    ESP_LOGI(TAG, "Auto asset check: fetching manifest (assets bundle only)");
+    start_ota_update(true);
 }
 
 static void purchase_selected_dessert(void)
 {
-    if (ws_client_dessert_purchase_pending()) return;
+    if (ws_client_dessert_purchase_pending()) {
+        /* 结算中：禁止重复购买，但要让用户知道按键被看到了 */
+        ui_set_dialogue(tr_text(&T_DESSERT_PENDING), 18);
+        aura_ui_mark_dirty();
+        return;
+    }
     const dessert_item_t *dessert = &s_dessert_catalog[s_dessert_sel];
     if (g_state.coins < dessert->price) {
         ui_set_dialogue(tr_text(&T_NOT_ENOUGH), 20);
@@ -1461,6 +2262,7 @@ static bool button_reached_cancel_hold(void)
 {
     int64_t start_ms = esp_timer_get_time() / 1000;
     while (voice_button_any_pressed()) {
+        task_wdt_reset_current();
         if ((esp_timer_get_time() / 1000) - start_ms >= CANCEL_HOLD_MS) {
             return true;
         }
@@ -1474,16 +2276,185 @@ static void button_wait_release(void)
     (void)voice_button_wait_release_with_timeout(1500);
 }
 
+static void audio_volume_load(void)
+{
+    nvs_handle_t nvs = 0;
+    uint8_t vol = AURA_DEFAULT_OUTPUT_VOLUME;
+    if (nvs_open("companion", NVS_READONLY, &nvs) != ESP_OK) {
+        return;
+    }
+    if (nvs_get_u8(nvs, "volume", &vol) == ESP_OK && vol <= 100) {
+        s_output_volume = (int)vol;
+    } else {
+        int32_t vol_i32 = AURA_DEFAULT_OUTPUT_VOLUME;
+        if (nvs_get_i32(nvs, "volume", &vol_i32) == ESP_OK &&
+            vol_i32 >= 0 && vol_i32 <= 100) {
+            s_output_volume = (int)vol_i32;
+        }
+    }
+    nvs_close(nvs);
+}
+
+static void audio_volume_save(void)
+{
+    nvs_handle_t nvs = 0;
+    if (nvs_open("companion", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_set_u8(nvs, "volume", (uint8_t)s_output_volume);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
 static void audio_apply_output_volume(int volume)
 {
     if (volume < 0) volume = 0;
     if (volume > 100) volume = 100;
     s_output_volume = volume;
     es8311_set_volume(s_output_volume);
+    audio_volume_save();
 
     char text[32];
     snprintf(text, sizeof(text), "%s %d%%", tr_text(&T_VOLUME_LABEL), s_output_volume);
     ui_set_dialogue(text, 12);
+}
+
+static void on_ws_ui_control(ws_ui_command_t cmd)
+{
+    if (!s_ui_ctrl_queue) return;
+    if (xQueueSend(s_ui_ctrl_queue, &cmd, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "UI control queue full, dropping cmd=%d", (int)cmd);
+    }
+}
+
+static void enter_file_transfer_mode(bool *ww_listening)
+{
+    if (s_file_transfer_open) return;
+    s_music_ui_open = false;
+    close_all_menus();
+    s_pending_open_file_transfer = false;
+    continuous_session_end();
+
+    music_player_request_stop();
+    music_player_set_storage_locked(true);
+
+    if (ww_listening && *ww_listening) {
+        wake_word_stop();
+        wake_word_clear_ring_buffer();
+        *ww_listening = false;
+    }
+
+    if (!sd_card_is_mounted()) {
+        (void)sd_card_init();
+    }
+    audio_stop_playback();
+    ws_client_cancel_pending_reply();
+    if (s_ws_ever_initialized) {
+        ws_client_prepare_for_ota();
+        /* Allow esp_websocket_client_destroy() to release internal TLS/task RAM before httpd_start(). */
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        s_ws_paused_for_transfer = true;
+    } else {
+        s_ws_paused_for_transfer = false;
+    }
+
+    s_file_transfer_open = true;
+    s_file_transfer_busy_warn = false;
+    s_file_transfer_busy_warn_until_ms = 0;
+
+    esp_err_t err = file_server_mode_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "file_server_mode_start failed: 0x%x", err);
+        s_file_transfer_open = false;
+        music_player_set_storage_locked(false);
+        music_player_rescan();
+        if (s_ws_paused_for_transfer) {
+            s_ws_paused_for_transfer = false;
+            ws_client_resume_after_ota();
+        }
+        ui_set_dialogue(sd_card_is_mounted() ? tr_text(&T_TRANSFER_START_ERR)
+                                            : tr_text(&T_MUSIC_NO_SD), 30);
+    }
+
+    aura_ui_reset_idle_surface();
+    aura_ui_mark_dirty();
+}
+
+static void exit_file_transfer_mode(void)
+{
+    if (!s_file_transfer_open) return;
+
+    file_server_mode_stop();
+    music_player_set_storage_locked(false);
+    music_player_rescan();
+    s_file_transfer_open = false;
+    s_file_transfer_busy_warn = false;
+    s_file_transfer_busy_warn_until_ms = 0;
+
+    if (s_ws_paused_for_transfer) {
+        s_ws_paused_for_transfer = false;
+        ws_client_resume_after_ota();
+    }
+    s_wake_resume_after_ms = esp_timer_get_time() / 1000 + 300;
+    aura_ui_reset_idle_surface();
+    aura_ui_mark_dirty();
+}
+
+static void process_ui_control_queue(bool *ww_listening)
+{
+    if (!s_ui_ctrl_queue) return;
+    ws_ui_command_t cmd = (ws_ui_command_t)0;
+    while (xQueueReceive(s_ui_ctrl_queue, &cmd, 0) == pdTRUE) {
+        ESP_LOGI(TAG, "Processing WS UI control cmd=%d", (int)cmd);
+        if (cmd == WS_UI_OPEN_MUSIC) {
+            s_pending_open_file_transfer = false;
+            if (s_file_transfer_open) {
+                file_server_info_t info = {0};
+                file_server_get_info(&info);
+                if (info.active_uploads > 0) {
+                    continue;
+                }
+                exit_file_transfer_mode();
+            }
+            close_all_menus();
+            s_music_ui_open = true;
+            if (!music_player_is_active()) {
+                esp_err_t ret = music_player_request_play_query(
+                    s_selected_music_folder[0] ? s_selected_music_folder : NULL,
+                    NULL, true);
+                if (ret != ESP_OK) {
+                    ui_set_dialogue(sd_card_is_mounted() ? tr_text(&T_MUSIC_NO_FILES)
+                                                        : tr_text(&T_MUSIC_NO_SD), 30);
+                }
+            }
+            aura_ui_reset_idle_surface();
+            aura_ui_mark_dirty();
+        } else if (cmd == WS_UI_OPEN_FILE_TRANSFER) {
+            if (fsm_get_state() == AURA_STATE_IDLE &&
+                !audio_is_non_music_playing() &&
+                !ws_client_is_tts_active()) {
+                enter_file_transfer_mode(ww_listening);
+            } else {
+                s_pending_open_file_transfer = true;
+            }
+        } else if (cmd == WS_UI_CLOSE_PANEL) {
+            s_pending_open_file_transfer = false;
+            s_music_ui_open = false;
+            close_all_menus();
+            if (s_file_transfer_open) {
+                file_server_info_t info = {0};
+                file_server_get_info(&info);
+                if (info.active_uploads == 0) {
+                    exit_file_transfer_mode();
+                } else {
+                    s_file_transfer_busy_warn = true;
+                    s_file_transfer_busy_warn_until_ms = esp_timer_get_time() / 1000 + 3000;
+                }
+            }
+            aura_ui_reset_idle_surface();
+            aura_ui_mark_dirty();
+        }
+    }
 }
 
 static void start_voice_session_from_key(bool *ww_listening)
@@ -1503,14 +2474,16 @@ static void start_voice_session_from_key(bool *ww_listening)
         ui_set_dialogue(wifi_manager_is_connected() ? diag : tr_text(&T_VOICE_OFFLINE), 30);
         return;
     }
+    update_power_save_state(false, true);
+    s_wake_i2s_suspended = false;
 
     if (ww_listening && *ww_listening) {
         wake_word_stop();
         *ww_listening = false;
     }
     s_ignore_listening_release = false;
-    /* A fresh user gesture arms continuation; the server still must opt in
-     * per reply before the next turn becomes hands-free. */
+    /* A fresh user gesture starts (or re-arms) hands-free continuation.  A
+     * previous long-press/menu cancellation must not suppress later turns. */
     continuous_session_begin();
     fsm_handle_event(AURA_EVT_WAKE_BUTTON);
 }
@@ -1705,13 +2678,15 @@ static void on_fsm_transition(aura_fsm_state_t old_state,
 
     switch (new_state) {
     case AURA_STATE_LISTENING:
-        s_menu_open = false;
+        close_all_menus();
         music_player_pause_for_interaction();
         /* 停止 SPEAKING 定时器 (打断场景) */
         if (s_speak_timer)
             esp_timer_stop(s_speak_timer);
 
         aura_ui_enter_listening(2 + (esp_random() % 2), 8);  /* 倾听姿势随机 2/3 */
+        /* The first turn remains normal push-to-talk. The hands-free hint is
+         * enabled only after the server explicitly asks for the next turn. */
         aura_ui_set_continuous_dialogue(false);
         ESP_LOGI(TAG, "LISTENING UI armed (old=%s)", fsm_state_name(old_state));
         break;
@@ -1728,6 +2703,7 @@ static void on_fsm_transition(aura_fsm_state_t old_state,
         break;
 
     case AURA_STATE_SPEAKING:
+        music_player_pause_for_interaction();
         /* 仅保留兜底超时，真正结束由 TTS 播放完成驱动 */
         if (s_speak_timer)
             esp_timer_start_once(s_speak_timer, SPEAKING_SAFETY_TIMEOUT_MS * 1000);
@@ -1755,10 +2731,65 @@ static void on_fsm_transition(aura_fsm_state_t old_state,
         g_state.current_pose = esp_random() % 2;  /* 待机姿势随机 0/1 */
         aura_ui_set_continuous_dialogue(false);
         ui_set_agent_panel(false, 0, "", "");
+        if (s_pending_open_file_transfer) {
+            continuous_session_end();
+        }
         music_player_resume_after_interaction();
         aura_ui_mark_dirty();
         break;
     }
+}
+
+static bool onboarding_state_active(const aura_state_t *state)
+{
+    if (!state || state->ui_mode != AURA_UI_IDLE || state->info_board_visible) {
+        return false;
+    }
+    return wifi_manager_is_provisioning();
+}
+
+static bool draw_onboarding_card_if_active(const aura_state_t *snapshot)
+{
+    if (!onboarding_state_active(snapshot)) {
+        return false;
+    }
+
+    renderer_draw_scene(snapshot);
+    uint8_t *gb = renderer_get_graybuf();
+    if (!gb) return false;
+
+    const char *title = NULL;
+    char line1[96] = {0};
+    char line2[96] = {0};
+    const char *line3 = NULL;
+    const char *footer = NULL;
+
+    const char *ssid = wifi_manager_get_provisioning_ssid();
+    const char *url = wifi_manager_get_provisioning_url();
+    const char *ssid_safe = (ssid && ssid[0]) ? ssid : "Aura-XXXXXX";
+    const char *url_safe = (url && url[0]) ? url : "http://192.168.4.1";
+    if (s_ui_language == AURA_LANG_EN) {
+        title = "Wi-Fi Setup";
+        snprintf(line1, sizeof(line1), "1. Join Wi-Fi %s (2.4GHz)", ssid_safe);
+        snprintf(line2, sizeof(line2), "2. Open %s in browser", url_safe);
+        line3 = "3. Select 2.4GHz Wi-Fi & save";
+        footer = "BOOT: Menu  Auto-connects to local gateway";
+    } else if (s_ui_language == AURA_LANG_JA) {
+        title = "Wi-Fi 設定";
+        snprintf(line1, sizeof(line1), "1. %s へ接続 (2.4GHz)", ssid_safe);
+        snprintf(line2, sizeof(line2), "2. %s を開く", url_safe);
+        line3 = "3. Wi-Fi を選んで保存";
+        footer = "BOOT: メニュー  接続後にローカル連携";
+    } else {
+        title = "Wi-Fi 配网引导";
+        snprintf(line1, sizeof(line1), "1. 连热点 %s (仅2.4GHz)", ssid_safe);
+        snprintf(line2, sizeof(line2), "2. 浏览器打开 %s", url_safe);
+        line3 = "3. 选家里 Wi-Fi 保存后自动重连";
+        footer = "BOOT 菜单  配网成功后自动连接本地网关";
+    }
+
+    mg_draw_onboarding_card(gb, title, line1, line2, line3, footer);
+    return true;
 }
 
 /* ── 显示任务 ──────────────────────────────────────── */
@@ -1792,8 +2823,47 @@ static void display_task(void *arg)
     sfx_play(SFX_STARTUP);
 
     while (1) {
+        uint32_t ota_frame_seq = s_ota_frame_requested_seq;
+        if (ota_frame_seq != s_ota_frame_flushed_seq) {
+            /* Render the full message immediately instead of exposing the
+             * normal typewriter animation one partial UTF-8 character at a
+             * time. Only the display task touches renderer/RLCD state. */
+            if (aura_ui_display_tick(true, DIALOGUE_PAGE_TICKS, &snapshot)) {
+                snapshot.text_char_index = (int)strlen(snapshot.display_text);
+                renderer_draw(&snapshot);
+                rlcd_flush(renderer_get_framebuffer());
+            }
+            s_ota_frame_flushed_seq = ota_frame_seq;
+            xEventGroupSetBits(g_event_group, EVT_OTA_FRAME_FLUSHED);
+            continue;
+        }
+
+        /* Freeze the last rendered OTA status frame. Display redraws read
+         * fonts/assets from flash and compete with OTA writes and TLS buffers. */
+        if (ota_update_is_running()) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
         bool hold_dialogue = audio_is_playing() || ws_client_is_tts_active();
         bool force_listening_ui = (fsm_get_state() == AURA_STATE_LISTENING);
+        static bool s_ft_drawn_once = false;
+        if (!s_file_transfer_open) {
+            s_ft_drawn_once = false;
+        }
+
+#if AURA_PANEL_TEST_FIRMWARE
+        /* Keep the information board as the base, while exposing the normal
+         * menu and OTA feedback so the preview can be operated without a
+         * serial console. */
+        aura_ui_display_tick(false, DIALOGUE_PAGE_TICKS, &snapshot);
+        renderer_draw_scene(&snapshot);
+        panel_test_draw_controls(renderer_get_graybuf(), &snapshot);
+        renderer_apply_threshold();
+        rlcd_flush(renderer_get_framebuffer());
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+#endif
 
         if (s_language_select_open) {
             aura_ui_display_tick(false, DIALOGUE_PAGE_TICKS, &snapshot);
@@ -1815,6 +2885,7 @@ static void display_task(void *arg)
         if (force_listening_ui) {
             s_menu_open = false;
             s_volume_menu_open = false;
+            s_sleep_menu_open = false;
             s_wifi_menu_open = false;
             /*
              * 续听由 audio/ws 任务触发，录音由 input 任务消费。这里直接收敛
@@ -1865,6 +2936,7 @@ static void display_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(24));
             continue;
         } else if (s_dessert_open) {
+            /* ── 甜品店：八款即时甜品，购买后由网关写回世界状态 ── */
             aura_ui_display_tick(false, DIALOGUE_PAGE_TICKS, &snapshot);
             int lang = tr_lang_index();
             const dessert_item_t *dessert = &s_dessert_catalog[s_dessert_sel];
@@ -1911,9 +2983,14 @@ static void display_task(void *arg)
                                tr_text(&T_SHOP_NOT_ENOUGH),
                                tr_text(&T_SHOP_WEAR),
                                tr_text(&T_SHOP_BUY),
+                               false,
+                               tr_text(&T_SHOP_PENDING),
                                tr_text(&T_SHOP_FOOTER));
             /* 商店用原始比例裁切预览：显示更大的 2/3 人物，避免缩小后线条碎裂。 */
-            renderer_draw_character_preview_crop(shop_outfit, 12, 54, 180, 216, 150, 8,
+            /* The gesture-safe atlas uses 320px cells (face center shifts by
+             * 50px in cell-local coordinates); keep the preview window aligned
+             * with the established 220px-cell composition. */
+            renderer_draw_character_preview_crop(shop_outfit, 9, 35, 188, 235, 150, 32,
                                                  preview_pose_for(shop_outfit));
             renderer_apply_threshold();
             rlcd_flush(renderer_get_framebuffer());
@@ -1934,40 +3011,292 @@ static void display_task(void *arg)
                                    tr_text(&T_WARDROBE_HOME),
                                    tr_text(&T_SHOP_WEAR),
                                    tr_text(&T_WARDROBE_FOOTER));
-            renderer_draw_character_preview_crop(s_wardrobe_sel, 12, 54, 180, 216, 150, 8,
+            renderer_draw_character_preview_crop(s_wardrobe_sel, 9, 35, 188, 235, 150, 32,
                                                  preview_pose_for(s_wardrobe_sel));
             renderer_apply_threshold();
             rlcd_flush(renderer_get_framebuffer());
-        } else if (s_menu_open) {
-            /* Normal UI with menu popup overlay */
-            aura_ui_display_tick(hold_dialogue, DIALOGUE_PAGE_TICKS, &snapshot);
-            renderer_draw_scene(&snapshot);
-            const char *header = NULL;
-            const char *menu_opts[MAIN_MENU_COUNT] = {0};
-            int menu_count = 0;
-            int draw_sel = (int)s_menu_sel;
-            if (s_volume_menu_open) {
-                get_volume_menu_labels(&header, menu_opts, &menu_count);
-                draw_sel = (int)s_volume_menu_sel;
-            } else if (s_wifi_menu_open) {
-                get_wifi_menu_labels(&header, menu_opts, &menu_count);
-                draw_sel = (int)s_wifi_menu_sel;
-            } else {
-                get_menu_labels(&header, menu_opts, &menu_count);
-            }
-            mg_draw_main_menu(renderer_get_graybuf(), draw_sel,
-                              s_volume_menu_open || s_wifi_menu_open,
-                              header, menu_opts, menu_count);
+        } else if (s_about_open) {
+            aura_ui_display_tick(false, DIALOGUE_PAGE_TICKS, &snapshot);
+            const esp_app_desc_t *app = esp_app_get_description();
+            const char *ver = (app && app->version[0]) ? app->version : "";
+            mg_draw_about_page(renderer_get_graybuf(), ver, tr_text(&T_ABOUT_FOOTER));
             renderer_apply_threshold();
             rlcd_flush(renderer_get_framebuffer());
-        } else if (aura_ui_display_tick(hold_dialogue, DIALOGUE_PAGE_TICKS, &snapshot)) {
-            renderer_draw(&snapshot);
+        } else if (s_file_transfer_open) {
+            static bool s_ft_last_needs_wifi = false;
+            static uint8_t s_ft_last_uploads = 0;
+            static uint32_t s_ft_last_bytes = 0;
+            static bool s_ft_last_warn = false;
+            static char s_ft_last_ip[48] = {0};
+            static int64_t s_ft_last_draw_ms = 0;
+
+            int64_t now_ms = esp_timer_get_time() / 1000;
+            if (s_file_transfer_busy_warn && now_ms >= s_file_transfer_busy_warn_until_ms) {
+                s_file_transfer_busy_warn = false;
+            }
+            bool dirty = aura_ui_display_tick(false, DIALOGUE_PAGE_TICKS, &snapshot);
+            if (snapshot.info_board_visible) {
+                aura_ui_reset_idle_surface();
+                snapshot.info_board_visible = false;
+            }
+            file_server_info_t info = {0};
+            file_server_get_info(&info);
+            bool changed = !s_ft_drawn_once || dirty ||
+                           info.needs_wifi != s_ft_last_needs_wifi ||
+                           info.active_uploads != s_ft_last_uploads ||
+                           info.bytes_written != s_ft_last_bytes ||
+                           (bool)s_file_transfer_busy_warn != s_ft_last_warn ||
+                           strcmp(info.url_ip, s_ft_last_ip) != 0 ||
+                           (now_ms - s_ft_last_draw_ms >= 500);
+            if (changed) {
+                panels_transfer_view_t tv = {
+                    .needs_wifi = info.needs_wifi,
+                    .url_ip = info.url_ip,
+                    .url_mdns = info.url_mdns,
+                    .bytes_written = info.bytes_written,
+                    .active_uploads = info.active_uploads,
+                    .busy_warning = s_file_transfer_busy_warn,
+                };
+                panels_draw_file_transfer(renderer_get_graybuf(), RLCD_WIDTH, RLCD_HEIGHT,
+                                          &snapshot, &tv);
+                renderer_apply_threshold();
+                rlcd_flush(renderer_get_framebuffer());
+                s_ft_drawn_once = true;
+                s_ft_last_needs_wifi = info.needs_wifi;
+                s_ft_last_uploads = info.active_uploads;
+                s_ft_last_bytes = info.bytes_written;
+                s_ft_last_warn = s_file_transfer_busy_warn;
+                strlcpy(s_ft_last_ip, info.url_ip, sizeof(s_ft_last_ip));
+                s_ft_last_draw_ms = now_ms;
+            }
+        } else if (s_menu_open) {
+            /* Fullscreen Level-2 Studio sheets/panels or Bottom Dock overlay */
+            aura_ui_display_tick(hold_dialogue, DIALOGUE_PAGE_TICKS, &snapshot);
+            if (snapshot.info_board_visible && !music_player_is_active()) {
+                close_all_menus();
+                renderer_draw(&snapshot);
+                rlcd_flush(renderer_get_framebuffer());
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+            if (s_volume_menu_open) {
+                draw_volume_panel_screen(renderer_get_graybuf());
+            } else if (s_sleep_menu_open) {
+                draw_sleep_panel_screen(renderer_get_graybuf());
+            } else if (s_wifi_menu_open) {
+                const char *header = NULL;
+                const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+                int menu_count = 0;
+                get_wifi_menu_labels(&header, menu_opts, &menu_count);
+                draw_sheet_menu_screen(renderer_get_graybuf(), (int)s_wifi_menu_sel,
+                                       header, NULL, menu_opts, menu_count);
+            } else if (s_music_folder_menu_open) {
+                const char *header = NULL;
+                const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+                int menu_count = 0;
+                get_music_folder_menu_labels(&header, menu_opts, &menu_count);
+                draw_sheet_menu_screen(renderer_get_graybuf(), (int)s_music_folder_menu_sel,
+                                       header, NULL, menu_opts, menu_count);
+            } else if (s_music_menu_open) {
+                const char *header = NULL;
+                const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+                int menu_count = 0;
+                get_music_menu_labels(&header, menu_opts, &menu_count);
+                draw_sheet_menu_screen(renderer_get_graybuf(), (int)s_music_menu_sel,
+                                       header, NULL, menu_opts, menu_count);
+            } else if (s_settings_menu_open) {
+                const char *card_titles[SETTINGS_MENU_COUNT] = {0};
+                const char *card_values[SETTINGS_MENU_COUNT] = {0};
+                const esp_app_desc_t *app = esp_app_get_description();
+                const char *ver = (app && app->version[0]) ? app->version : "";
+                get_settings_grid_items(card_titles, card_values);
+                mg_draw_settings_grid(renderer_get_graybuf(), (int)s_settings_menu_sel,
+                                      tr_text(&T_MENU_SETTINGS), ver,
+                                      card_titles, card_values, SETTINGS_MENU_COUNT,
+                                      tr_text(&T_SETTINGS_FOOTER));
+            } else if (s_store_menu_open) {
+                draw_store_hub_screen(renderer_get_graybuf(), snapshot.coins);
+            } else {
+                const char *header = NULL;
+                const char *menu_opts[MENU_MAX_OPTIONS] = {0};
+                int menu_count = 0;
+                get_menu_labels(&header, menu_opts, &menu_count);
+                if (music_player_is_active()) {
+                    music_player_status_t mst = {0};
+                    music_player_get_status(&mst);
+                    build_and_draw_music_player(renderer_get_graybuf(), &snapshot, &mst,
+                                                (uint32_t)(esp_timer_get_time() / 250000LL));
+                } else {
+                    snapshot.display_text[0] = '\0';
+                    snapshot.dialogue_ticks_left = 0;
+                    renderer_draw_scene(&snapshot);
+                }
+                mg_draw_bottom_dock(renderer_get_graybuf(), (int)s_menu_sel,
+                                    menu_opts, menu_count, tr_text(&T_DOCK_FOOTER));
+            }
+            renderer_apply_threshold();
             rlcd_flush(renderer_get_framebuffer());
+        } else {
+            static bool s_prev_onboarding_visible = false;
+            static bool s_was_now_playing = false;
+            static uint32_t s_last_np_sec = UINT32_MAX;
+            static int s_last_np_idx = -1;
+            static int s_last_np_cursor = -1;
+            static int s_last_np_count = -1;
+            static bool s_last_np_active = false;
+            static bool s_last_np_paused = false;
+            static int s_last_np_mode = -1;
+            static char s_last_np_title[160] = {0};
+            static char s_last_np_folder[64] = {0};
+            static int64_t s_last_np_draw_ms = 0;
+            static int64_t s_last_music_idle_keepalive_ms = 0;
+
+            bool onboarding_now = wifi_manager_is_provisioning();
+            if (onboarding_now != s_prev_onboarding_visible) {
+                s_prev_onboarding_visible = onboarding_now;
+                aura_ui_mark_dirty();
+            }
+
+            bool voice_active = (fsm_get_state() != AURA_STATE_IDLE) ||
+                                (g_state.ui_mode != AURA_UI_IDLE) ||
+                                ws_client_is_tts_active() ||
+                                audio_is_non_music_playing();
+            bool show_now_playing = (s_music_ui_open || music_player_is_active()) &&
+                                    !voice_active && !onboarding_now;
+            if (show_now_playing) {
+                music_player_status_t mst = {0};
+                music_player_get_status(&mst);
+                int64_t now_ms = esp_timer_get_time() / 1000;
+                if (mst.index >= 0 && mst.index != s_music_last_playing_idx) {
+                    if (s_music_list_sel == s_music_last_playing_idx ||
+                        s_music_last_playing_idx < 0 ||
+                        (now_ms - s_music_cursor_touched_ms) > 8000) {
+                        s_music_list_sel = mst.index;
+                    }
+                    s_music_last_playing_idx = mst.index;
+                }
+                if (mst.count <= 0) {
+                    s_music_list_sel = 0;
+                } else {
+                    if (s_music_list_sel < 0) s_music_list_sel = 0;
+                    if (s_music_list_sel >= mst.count) s_music_list_sel = mst.count - 1;
+                }
+                if ((s_music_ui_open || (mst.active && !mst.paused)) &&
+                    (g_state.info_board_visible || now_ms - s_last_music_idle_keepalive_ms >= 20000)) {
+                    aura_ui_reset_idle_surface();
+                    s_last_music_idle_keepalive_ms = now_ms;
+                }
+                bool tick_dirty = aura_ui_display_tick(hold_dialogue, DIALOGUE_PAGE_TICKS, &snapshot);
+                uint32_t sec = mst.elapsed_ms / 1000u;
+                bool np_changed = !s_was_now_playing || tick_dirty ||
+                                  mst.active != s_last_np_active ||
+                                  mst.paused != s_last_np_paused ||
+                                  mst.index != s_last_np_idx ||
+                                  mst.count != s_last_np_count ||
+                                  (int)s_music_list_sel != s_last_np_cursor ||
+                                  (int)mst.mode != s_last_np_mode ||
+                                  sec != s_last_np_sec ||
+                                  strcmp(mst.title, s_last_np_title) != 0 ||
+                                  strcmp(mst.folder, s_last_np_folder) != 0 ||
+                                  (!mst.paused && mst.active && (now_ms - s_last_np_draw_ms >= 250));
+                if (np_changed) {
+                    build_and_draw_music_player(renderer_get_graybuf(), &snapshot, &mst,
+                                                (uint32_t)(now_ms / 250));
+                    renderer_apply_threshold();
+                    rlcd_flush(renderer_get_framebuffer());
+                    s_was_now_playing = true;
+                    s_last_np_sec = sec;
+                    s_last_np_idx = mst.index;
+                    s_last_np_count = mst.count;
+                    s_last_np_active = mst.active;
+                    s_last_np_cursor = (int)s_music_list_sel;
+                    s_last_np_paused = mst.paused;
+                    s_last_np_mode = (int)mst.mode;
+                    strlcpy(s_last_np_title, mst.title, sizeof(s_last_np_title));
+                    strlcpy(s_last_np_folder, mst.folder, sizeof(s_last_np_folder));
+                    s_last_np_draw_ms = now_ms;
+                }
+            } else {
+                if (s_was_now_playing) {
+                    s_was_now_playing = false;
+                    aura_ui_mark_dirty();
+                }
+                if (aura_ui_display_tick(hold_dialogue, DIALOGUE_PAGE_TICKS, &snapshot)) {
+                    if (draw_onboarding_card_if_active(&snapshot)) {
+                        renderer_apply_threshold();
+                    } else {
+                        renderer_draw(&snapshot);
+                    }
+                    rlcd_flush(renderer_get_framebuffer());
+                }
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));  // ~10fps 足够
     }
 }
+
+#if AURA_DITHER_TEST_FIRMWARE
+/* Minimal display-only firmware for comparing frame dither modes on hardware. */
+static void dither_test_draw_frame(int scene, bool paused)
+{
+    renderer_draw_background_preview(scene);
+    uint8_t *gray = renderer_get_graybuf();
+    if (!gray) return;
+
+    /* Keep the label out of the scene so the same pixels are compared each time. */
+    memset(gray, 0, RLCD_WIDTH * 22);
+    render_frame_dither_mode_t mode = renderer_get_frame_dither_mode();
+    char title[64];
+    snprintf(title, sizeof(title), "DITHER %d/%d  %s",
+             (int)mode + 1, FRAME_DITHER_MODE_COUNT,
+             renderer_get_frame_dither_mode_name());
+    font_draw_string_2x(gray, RLCD_WIDTH, 6, 3, title, 255);
+    font_draw_string(gray, RLCD_WIDTH, 6, RLCD_HEIGHT - 10,
+                     paused ? "KEY NEXT  BOOT RESUME" : "KEY NEXT  BOOT PAUSE", 0);
+
+    renderer_apply_threshold();
+    rlcd_flush(renderer_get_framebuffer());
+}
+
+static void dither_test_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGW(TAG, "DITHER TEST FIRMWARE: display only, no audio/network");
+    ESP_ERROR_CHECK(rlcd_init());
+    renderer_init();
+    buttons_init();
+    rlcd_clear(0xFF);
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    const int scene = 0;  /* Keep every mode on the same living-room source. */
+    bool paused = false;
+    int64_t next_auto_ms = esp_timer_get_time() / 1000 + 5000;
+    dither_test_draw_frame(scene, paused);
+
+    while (1) {
+        button_event_t key_evt = buttons_poll_key();
+        button_event_t boot_evt = buttons_poll_boot();
+        if (key_evt == BTN_EVENT_KEY_SHORT) {
+            renderer_cycle_frame_dither_mode();
+            next_auto_ms = esp_timer_get_time() / 1000 + 5000;
+            dither_test_draw_frame(scene, paused);
+        } else if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+            paused = !paused;
+            next_auto_ms = esp_timer_get_time() / 1000 + 5000;
+            dither_test_draw_frame(scene, paused);
+        }
+
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (!paused && now_ms >= next_auto_ms) {
+            renderer_cycle_frame_dither_mode();
+            next_auto_ms = now_ms + 5000;
+            dither_test_draw_frame(scene, paused);
+        }
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+}
+#endif
 
 /* ── 音频任务 ──────────────────────────────────────── */
 static void audio_task(void *arg)
@@ -1975,6 +3304,7 @@ static void audio_task(void *arg)
     ESP_LOGI(TAG, "Audio task started");
     audio_pipeline_init();
     es8311_set_volume(s_output_volume);
+    ESP_LOGI(TAG, "Output volume initialized: %d%%", s_output_volume);
     sfx_init();  // 从 SD 卡加载音效
     music_player_init();
     s_audio_ready = true;
@@ -1994,6 +3324,8 @@ static void audio_task(void *arg)
 
 /* ── 网络任务 ──────────────────────────────────────── */
 #define WS_REDISCOVER_AFTER_MS 30000  /* 连不上网关多久后重新 mDNS 发现 */
+#define WIFI_PROVISION_NOTICE_REFRESH_MS 5000
+#define OTA_BOOT_HEALTH_STABLE_MS 3000
 
 static void network_task(void *arg)
 {
@@ -2004,8 +3336,9 @@ static void network_task(void *arg)
     char ws_last_saved_uri[AURA_WS_URI_MAX_LEN] = {0};
     int64_t ws_not_ready_since_ms = 0;
     int64_t ota_health_ready_since_ms = 0;
+    int64_t provisioning_notice_ms = 0;
+    int64_t last_prov_retry_ms = 0;
     bool ota_health_confirmed = false;
-    bool ota_resources_after_confirm = ota_update_running_app_pending_verify();
 
     while (s_language_select_open) {
         task_wdt_reset_if(wdt_enabled);
@@ -2015,7 +3348,17 @@ static void network_task(void *arg)
     ESP_ERROR_CHECK(wifi_manager_init());
     s_wifi_manager_ready = true;
     esp_err_t wifi_ret = wifi_manager_connect();
-    if (wifi_ret != ESP_OK) {
+    if (wifi_ret == ESP_ERR_NOT_FOUND && wifi_manager_needs_provisioning()) {
+        ESP_LOGI(TAG, "No saved Wi-Fi; starting provisioning automatically");
+        esp_err_t provision_ret = wifi_manager_start_provisioning();
+        if (provision_ret == ESP_OK) {
+            show_wifi_provisioning_dialogue();
+            provisioning_notice_ms = esp_timer_get_time() / 1000;
+        } else {
+            ESP_LOGE(TAG, "Automatic Wi-Fi provisioning failed: 0x%x", provision_ret);
+            ui_set_dialogue(tr_text(&T_WIFI_SETUP_ERR), 30);
+        }
+    } else if (wifi_ret != ESP_OK) {
         ESP_LOGW(TAG, "Wi-Fi startup skipped/failed: 0x%x", wifi_ret);
         ui_set_dialogue(tr_text(&T_WIFI_OFFLINE), 40);
     }
@@ -2023,72 +3366,62 @@ static void network_task(void *arg)
     while (1) {
         task_wdt_reset_if(wdt_enabled);
 
-        if (wifi_manager_is_provisioning()) {
-            vTaskDelay(pdMS_TO_TICKS(200));
-            continue;
-        }
-
-        if (!wifi_manager_is_connected()) {
-            if (!ota_health_confirmed) ota_health_ready_since_ms = 0;
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-
-        if (s_ota_manual_requested) {
-            s_ota_manual_requested = false;
-            bool restore_wdt = wdt_enabled;
-            if (restore_wdt) {
-                esp_task_wdt_delete(NULL);
-                wdt_enabled = false;
-            }
-            esp_err_t ota_err = ota_update_run_blocking(ota_status_changed, NULL, false);
-            if (restore_wdt) wdt_enabled = task_wdt_add_current("network");
-            if (ota_err != ESP_OK) {
-                ESP_LOGE(TAG, "Manual OTA failed on network task: %s",
-                         esp_err_to_name(ota_err));
-            }
-            continue;
-        }
-
+        /* Confirm a newly booted OTA image after the local hardware path is
+         * healthy. Pairing, Wi-Fi provisioning and backend authentication are
+         * recoverable runtime states and must not keep a valid image pending;
+         * otherwise a user restart rolls back to the previous firmware. */
         EventBits_t ready_bits = xEventGroupGetBits(g_event_group);
         if (!ota_health_confirmed && s_audio_ready && (ready_bits & EVT_DISPLAY_READY) != 0) {
             int64_t now_ms = esp_timer_get_time() / 1000;
             if (ota_health_ready_since_ms == 0) {
                 ota_health_ready_since_ms = now_ms;
-            } else if (now_ms - ota_health_ready_since_ms >= 10000) {
+            } else if (now_ms - ota_health_ready_since_ms >= OTA_BOOT_HEALTH_STABLE_MS) {
                 esp_err_t confirm_err = ota_update_confirm_running_app();
                 if (confirm_err != ESP_OK) {
                     ESP_LOGE(TAG, "OTA boot confirmation failed: %s", esp_err_to_name(confirm_err));
                     ota_health_ready_since_ms = now_ms;
                 } else {
                     ota_health_confirmed = true;
-                    if (ota_resources_after_confirm) {
-                        ota_resources_after_confirm = false;
-                        ESP_LOGI(TAG, "Starting post-upgrade resource continuation");
-                        ws_client_prepare_for_ota();
-                        vTaskDelay(pdMS_TO_TICKS(1000));
-                        bool restore_wdt = wdt_enabled;
-                        if (restore_wdt) {
-                            esp_task_wdt_delete(NULL);
-                            wdt_enabled = false;
-                        }
-                        esp_err_t resource_err = ota_update_run_blocking(
-                            ota_status_changed, NULL, true);
-                        if (restore_wdt) wdt_enabled = task_wdt_add_current("network");
-                        if (resource_err != ESP_OK) {
-                            ESP_LOGE(TAG, "Could not start resource continuation: %s",
-                                     esp_err_to_name(resource_err));
-                            ws_client_resume_after_ota();
-                        }
-                    }
                 }
             }
         }
 
-        if (ota_update_is_running()) {
+        if (s_file_transfer_open || file_server_mode_is_active()) {
+            ws_not_ready_since_ms = 0;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        if (wifi_manager_is_provisioning()) {
+            int64_t now_ms = esp_timer_get_time() / 1000;
+            if (now_ms - provisioning_notice_ms >= WIFI_PROVISION_NOTICE_REFRESH_MS) {
+                show_wifi_provisioning_dialogue();
+                provisioning_notice_ms = now_ms;
+            }
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
+
+        if (!wifi_manager_is_connected()) {
+            int64_t now_ms = esp_timer_get_time() / 1000;
+            if (wifi_manager_needs_provisioning() &&
+                !wifi_manager_is_provisioning() &&
+                now_ms >= s_wifi_manual_reconnect_until_ms &&
+                (last_prov_retry_ms == 0 || now_ms - last_prov_retry_ms >= 5000)) {
+                last_prov_retry_ms = now_ms;
+                ESP_LOGW(TAG, "Wi-Fi offline & needs provisioning; reopening SoftAP");
+                if (wifi_manager_start_provisioning() == ESP_OK) {
+                    show_wifi_provisioning_dialogue();
+                    provisioning_notice_ms = now_ms;
+                } else {
+                    ESP_LOGE(TAG, "Auto Wi-Fi provisioning restart failed");
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        s_wifi_manual_reconnect_until_ms = 0;
+        last_prov_retry_ms = 0;
 
         if (!ws_ready) {
             ESP_LOGI(TAG, "WiFi connected, starting WebSocket");
@@ -2097,16 +3430,22 @@ static void network_task(void *arg)
                 ws_uri[sizeof(ws_uri) - 1] = '\0';
             }
             ESP_LOGI(TAG, "Using Aura Lily WebSocket URI: %s", ws_uri);
+            ws_client_set_uplink_busy_fn(pcm_upload_is_busy);
             if (ws_client_init(ws_uri) != ESP_OK) {
                 ESP_LOGE(TAG, "WebSocket init failed");
-                sfx_play(SFX_ERROR);
+                if (!music_player_is_active() && !audio_is_playing()) {
+                    sfx_play(SFX_ERROR);
+                }
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
             ws_ready = true;
+            s_ws_ever_initialized = true;
             if (ws_client_connect() != ESP_OK) {
                 ESP_LOGE(TAG, "WebSocket connect failed");
-                sfx_play(SFX_ERROR);
+                if (!music_player_is_active() && !audio_is_playing()) {
+                    sfx_play(SFX_ERROR);
+                }
             }
         }
 
@@ -2152,8 +3491,8 @@ static void sensor_task(void *arg)
 
     // 初始化传感器
     shtc3_init();
-    pcf85063_init();
     battery_init();
+    pcf85063_init();
 
     int env_poll_ticks = 0;
     int battery_poll_ticks = 5;
@@ -2180,18 +3519,24 @@ static void sensor_task(void *arg)
             }
         }
 
-        /* RLCD battery voltage is sampled slowly and filtered in battery.c. */
-        if (battery_poll_ticks <= 0) {
-            int percent = 0;
-            bool valid = false;
-            battery_read(&percent, &valid);
-            if (g_state.battery_valid != valid ||
-                (valid && g_state.battery_percent != percent)) {
-                g_state.battery_valid = valid;
-                g_state.battery_percent = percent;
-                aura_ui_mark_dirty();
+        /* Battery is local hardware state; sample slowly to avoid ADC noise. */
+        {
+            if (battery_poll_ticks <= 0) {
+                int percent = 0;
+                bool valid = false;
+                battery_read(&percent, &valid);
+                if (valid && g_state.battery_valid &&
+                    percent > g_state.battery_percent + 3)
+                    percent = g_state.battery_percent + 3;
+                if (g_state.battery_valid != valid ||
+                    (valid && g_state.battery_percent != percent)) {
+                    g_state.battery_valid = valid;
+                    g_state.battery_percent = percent;
+                    aura_ui_mark_dirty();
+                }
+                battery_poll_ticks = 30;
             }
-            battery_poll_ticks = 30;
+            battery_poll_ticks--;
         }
 
         /* 温湿度每 30 秒采一次，时间每秒刷新 */
@@ -2272,7 +3617,6 @@ static void sensor_task(void *arg)
         }
 
         env_poll_ticks--;
-        battery_poll_ticks--;
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
@@ -2634,7 +3978,7 @@ static void input_task(void *arg)
     if (ww_ret != ESP_OK) {
         ESP_LOGW(TAG, "Wake word init failed (0x%x), button-only mode", ww_ret);
     } else {
-        ESP_LOGI(TAG, "Wake word '你好奥拉' / '你好欧拉' ready!");
+        ESP_LOGI(TAG, "Wake word '你好奥拉/你好欧拉' ready!");
         ww_available = true;
     }
 
@@ -2672,6 +4016,7 @@ static void input_task(void *arg)
 
     while (1) {
         task_wdt_reset_if(wdt_enabled);
+        process_ui_control_queue(&ww_listening);
         aura_fsm_state_t state = fsm_get_state();
         gpio_scan_diag_poll();
         button_probe_poll();
@@ -2692,6 +4037,7 @@ static void input_task(void *arg)
         }
 
         if (ota_update_is_running()) {
+            update_power_save_state(false, true);
             if (ww_listening) {
                 wake_word_stop();
                 wake_word_clear_ring_buffer();
@@ -2712,9 +4058,75 @@ static void input_task(void *arg)
             g_state.mic_level = 0;
         }
 
+        if (s_pending_open_file_transfer && state == AURA_STATE_IDLE &&
+            !audio_is_non_music_playing() && !ws_client_is_tts_active()) {
+            enter_file_transfer_mode(&ww_listening);
+            vTaskDelay(pdMS_TO_TICKS(30));
+            continue;
+        }
+
+        static int64_t s_high_perf_until_ms = 0;
+        int64_t ps_now_ms = esp_timer_get_time() / 1000;
+        bool deep_sleep_window = is_in_deep_sleep_window(s_deep_sleep_sched);
+        bool high_perf_now = (state != AURA_STATE_IDLE) ||
+                             audio_is_non_music_playing() ||
+                             ws_client_is_tts_active() ||
+                             ota_update_is_running() ||
+                             s_file_transfer_open ||
+                             file_server_mode_is_active() ||
+                             wifi_manager_is_provisioning();
+        if (high_perf_now) {
+            s_high_perf_until_ms = ps_now_ms + 20000;
+        }
+        bool high_perf_net = high_perf_now || (ps_now_ms < s_high_perf_until_ms);
+        bool deep_sleep_standby = deep_sleep_window &&
+                                  !high_perf_net &&
+                                  !audio_is_playing() &&
+                                  !s_music_ui_open &&
+                                  !music_player_is_active() &&
+                                  !s_menu_open &&
+                                  !s_shop_open &&
+                                  !s_wardrobe_open &&
+                                  !s_dessert_open &&
+                                  !s_about_open;
+        update_power_save_state(deep_sleep_standby, high_perf_net);
+
         /* ── IDLE: 按键 + 唤醒词 ── */
         if (state == AURA_STATE_IDLE) {
             int64_t now_ms = esp_timer_get_time() / 1000;
+
+            /* ── Wi-Fi File Transfer Mode ───────────────────────────── */
+            if (s_file_transfer_open) {
+                if (ww_listening) {
+                    wake_word_stop();
+                    wake_word_clear_ring_buffer();
+                    ww_listening = false;
+                }
+                g_state.mic_level = 0;
+
+                button_event_t boot_evt = buttons_poll_boot();
+                button_event_t key_evt  = buttons_poll_key();
+                if (boot_evt != BTN_EVENT_NONE || key_evt != BTN_EVENT_NONE) {
+                    file_server_info_t info = {0};
+                    file_server_get_info(&info);
+                    if (info.active_uploads > 0) {
+                        s_file_transfer_busy_warn = true;
+                        s_file_transfer_busy_warn_until_ms = now_ms + 3000;
+                        sfx_play(SFX_ERROR);
+                        aura_ui_mark_dirty();
+                        if (key_evt == BTN_EVENT_KEY_LONG) {
+                            (void)voice_button_wait_release_with_timeout(5000);
+                        }
+                    } else {
+                        if (key_evt == BTN_EVENT_KEY_LONG) {
+                            (void)voice_button_wait_release_with_timeout(5000);
+                        }
+                        exit_file_transfer_mode();
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
 
             /* ── Minigame: tick + full button routing ───────────────── */
             if (mg_is_active()) {
@@ -2724,6 +4136,26 @@ static void input_task(void *arg)
                 if (boot_evt == BTN_EVENT_BOOT_SHORT) mg_handle_input(MG_INPUT_LEFT);
                 if (key_evt2 == BTN_EVENT_KEY_SHORT) mg_handle_input(MG_INPUT_CONFIRM);
                 else if (key_evt2 == BTN_EVENT_KEY_LONG) mg_handle_input(MG_INPUT_BACK);
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
+
+            /* ── About page ─────────────────────────────────────────── */
+            if (s_about_open) {
+                button_event_t boot_evt = buttons_poll_boot();
+                button_event_t key_evt  = buttons_poll_key();
+                if (key_evt == BTN_EVENT_KEY_LONG) {
+                    (void)voice_button_wait_release_with_timeout(5000);
+                    s_about_open = false;
+                    aura_ui_reset_idle_surface();
+                    aura_ui_mark_dirty();
+                } else if (boot_evt == BTN_EVENT_BOOT_SHORT ||
+                           boot_evt == BTN_EVENT_BOOT_LONG ||
+                           key_evt == BTN_EVENT_KEY_SHORT) {
+                    s_about_open = false;
+                    aura_ui_reset_idle_surface();
+                    aura_ui_mark_dirty();
+                }
                 vTaskDelay(pdMS_TO_TICKS(50));
                 continue;
             }
@@ -2740,15 +4172,52 @@ static void input_task(void *arg)
                         int sel = (int)s_volume_menu_sel;
                         if (sel == VOLUME_MENU_DOWN) {
                             audio_apply_output_volume(s_output_volume - 5);
-                        } else if (sel == VOLUME_MENU_UP) {
-                            audio_apply_output_volume(s_output_volume + 5);
                         } else {
-                            s_volume_menu_open = false;
-                            s_menu_sel = MAIN_MENU_VOLUME;
+                            audio_apply_output_volume(s_output_volume + 5);
                         }
+                        aura_ui_mark_dirty();
                     } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
                         s_volume_menu_open = false;
-                        s_menu_sel = MAIN_MENU_VOLUME;
+                        s_settings_menu_open = true;
+                        s_settings_menu_sel = SETTINGS_MENU_VOLUME;
+                        (void)voice_button_wait_release_with_timeout(5000);
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+
+                if (s_sleep_menu_open) {
+                    if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+                        s_sleep_menu_sel = (s_sleep_menu_sel + 1) % SLEEP_MENU_COUNT;
+                    }
+                    if (mkey_evt == BTN_EVENT_KEY_SHORT) {
+                        int sel = (int)s_sleep_menu_sel;
+                        if (sel == SLEEP_MENU_DEEP_SLEEP) {
+                            s_deep_sleep_sched = (deep_sleep_schedule_t)(
+                                ((int)s_deep_sleep_sched + 1) % DEEP_SLEEP_SCHEDULE_COUNT);
+                            deep_sleep_schedule_save(s_deep_sleep_sched);
+                            aura_ui_mark_dirty();
+                        } else {
+                            const int n_min = (int)(sizeof(s_sleep_menu_minutes) /
+                                                    sizeof(s_sleep_menu_minutes[0]));
+                            int cur = aura_ui_get_sleep_timeout_minutes();
+                            int next_idx = 0;
+                            for (int i = 0; i < n_min; i++) {
+                                if (s_sleep_menu_minutes[i] == cur) {
+                                    next_idx = (i + 1) % n_min;
+                                    break;
+                                }
+                            }
+                            if (!aura_ui_set_sleep_timeout_minutes(s_sleep_menu_minutes[next_idx])) {
+                                sfx_play(SFX_ERROR);
+                            }
+                            aura_ui_mark_dirty();
+                        }
+                    } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
+                        s_sleep_menu_open = false;
+                        s_settings_menu_open = true;
+                        s_settings_menu_sel = SETTINGS_MENU_SLEEP;
+                        (void)voice_button_wait_release_with_timeout(5000);
                     }
                     vTaskDelay(pdMS_TO_TICKS(30));
                     continue;
@@ -2762,23 +4231,215 @@ static void input_task(void *arg)
                         int sel = (int)s_wifi_menu_sel;
                         if (sel == WIFI_MENU_SLOT_1 || sel == WIFI_MENU_SLOT_2) {
                             s_menu_open = false;
+                            s_settings_menu_open = false;
                             s_wifi_menu_open = false;
                             wifi_menu_connect_saved_slot(sel == WIFI_MENU_SLOT_1 ? 0 : 1);
                         } else if (sel == WIFI_MENU_RECONNECT) {
                             s_menu_open = false;
+                            s_settings_menu_open = false;
                             s_wifi_menu_open = false;
                             wifi_menu_reconnect();
                         } else if (sel == WIFI_MENU_PROVISION) {
                             s_menu_open = false;
+                            s_settings_menu_open = false;
                             s_wifi_menu_open = false;
                             wifi_menu_start_provisioning();
                         } else {
                             s_wifi_menu_open = false;
-                            s_menu_sel = MAIN_MENU_WIFI;
+                            s_settings_menu_open = true;
+                            s_settings_menu_sel = SETTINGS_MENU_WIFI;
                         }
                     } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
                         s_wifi_menu_open = false;
-                        s_menu_sel = MAIN_MENU_WIFI;
+                        s_settings_menu_open = true;
+                        s_settings_menu_sel = SETTINGS_MENU_WIFI;
+                        (void)voice_button_wait_release_with_timeout(5000);
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+
+                if (s_music_folder_menu_open) {
+                    int fcount = s_music_folder_menu_count > 0 ? s_music_folder_menu_count : 1;
+                    if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+                        s_music_folder_menu_sel = (s_music_folder_menu_sel + 1) % fcount;
+                    }
+                    if (mkey_evt == BTN_EVENT_KEY_SHORT) {
+                        int sel = (int)s_music_folder_menu_sel;
+                        if (sel == fcount - 1) {
+                            s_music_folder_menu_open = false;
+                            s_music_menu_sel = MUSIC_MENU_FOLDER;
+                        } else if (s_music_folder_has_next_page && sel == fcount - 2) {
+                            s_music_folder_page++;
+                            s_music_folder_menu_sel = 0;
+                        } else if (sel >= 0 && sel < fcount) {
+                            const char *target = s_music_folder_menu_targets[sel];
+                            strlcpy(s_selected_music_folder, target,
+                                    sizeof(s_selected_music_folder));
+                            esp_err_t ret = music_player_select_folder(target);
+                            if (ret != ESP_OK) {
+                                sfx_play(SFX_ERROR);
+                                ui_set_dialogue(sd_card_is_mounted() ? tr_text(&T_MUSIC_NO_FILES)
+                                                                    : tr_text(&T_MUSIC_NO_SD), 25);
+                            }
+                            s_music_folder_menu_open = false;
+                            s_music_menu_sel = MUSIC_MENU_FOLDER;
+                        }
+                    } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
+                        s_music_folder_menu_open = false;
+                        s_music_menu_sel = MUSIC_MENU_FOLDER;
+                        (void)voice_button_wait_release_with_timeout(5000);
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+
+                if (s_music_menu_open) {
+                    if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+                        s_music_menu_sel = (s_music_menu_sel + 1) % MUSIC_MENU_COUNT;
+                    }
+                    if (mkey_evt == BTN_EVENT_KEY_SHORT) {
+                        int sel = (int)s_music_menu_sel;
+                        music_player_status_t st = {0};
+                        music_player_get_status(&st);
+                        if (sel == MUSIC_MENU_PLAY_PAUSE) {
+                            if (!st.active) {
+                                esp_err_t ret = music_player_request_play_query(
+                                    s_selected_music_folder[0] ? s_selected_music_folder : NULL,
+                                    NULL, false);
+                                if (ret == ESP_OK) {
+                                    close_all_menus();
+                                    aura_ui_reset_idle_surface();
+                                    aura_ui_mark_dirty();
+                                } else {
+                                    sfx_play(SFX_ERROR);
+                                    ui_set_dialogue(sd_card_is_mounted() ? tr_text(&T_MUSIC_NO_FILES)
+                                                                        : tr_text(&T_MUSIC_NO_SD), 25);
+                                }
+                            } else if (st.paused) {
+                                (void)music_player_request_resume();
+                            } else {
+                                (void)music_player_request_pause();
+                            }
+                        } else if (sel == MUSIC_MENU_NEXT) {
+                            if (music_player_request_next() != ESP_OK) {
+                                sfx_play(SFX_ERROR);
+                                ui_set_dialogue(sd_card_is_mounted() ? tr_text(&T_MUSIC_NO_FILES)
+                                                                    : tr_text(&T_MUSIC_NO_SD), 25);
+                            }
+                        } else if (sel == MUSIC_MENU_PREV) {
+                            if (music_player_request_prev() != ESP_OK) {
+                                sfx_play(SFX_ERROR);
+                                ui_set_dialogue(sd_card_is_mounted() ? tr_text(&T_MUSIC_NO_FILES)
+                                                                    : tr_text(&T_MUSIC_NO_SD), 25);
+                            }
+                        } else if (sel == MUSIC_MENU_MODE) {
+                            music_mode_t cur_mode = music_player_get_mode();
+                            music_mode_t next_mode = (music_mode_t)(((int)cur_mode + 1) % 3);
+                            if (music_player_set_mode(next_mode) != ESP_OK) {
+                                sfx_play(SFX_ERROR);
+                            }
+                        } else if (sel == MUSIC_MENU_FOLDER) {
+                            refresh_music_folder_list();
+                            s_music_folder_menu_open = true;
+                            s_music_folder_menu_sel = 0;
+                        } else if (sel == MUSIC_MENU_STOP) {
+                            (void)music_player_request_stop();
+                            s_music_ui_open = false;
+                            close_all_menus();
+                            aura_ui_reset_idle_surface();
+                            aura_ui_mark_dirty();
+                        } else {
+                            if (s_music_ui_open || music_player_is_active()) {
+                                close_all_menus();
+                            } else {
+                                s_music_menu_open = false;
+                                s_menu_sel = MAIN_MENU_MUSIC;
+                            }
+                            aura_ui_reset_idle_surface();
+                            aura_ui_mark_dirty();
+                        }
+                    } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
+                        if (s_music_ui_open || music_player_is_active()) {
+                            close_all_menus();
+                        } else {
+                            s_music_menu_open = false;
+                            s_menu_sel = MAIN_MENU_MUSIC;
+                        }
+                        aura_ui_reset_idle_surface();
+                        aura_ui_mark_dirty();
+                        (void)voice_button_wait_release_with_timeout(5000);
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+
+                if (s_store_menu_open) {
+                    if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+                        s_store_menu_sel = (s_store_menu_sel + 1) % STORE_MENU_COUNT;
+                    }
+                    if (mkey_evt == BTN_EVENT_KEY_SHORT) {
+                        int sel = (int)s_store_menu_sel;
+                        if (sel == STORE_MENU_CLOTHES) {
+                            s_store_menu_open = false;
+                            s_menu_open = false;
+                            s_shop_open = true;
+                            aura_ui_reset_idle_surface();
+                            s_shop_sel = 0;
+                        } else if (sel == STORE_MENU_DESSERT) {
+                            s_store_menu_open = false;
+                            s_menu_open = false;
+                            s_dessert_open = true;
+                            aura_ui_reset_idle_surface();
+                            s_dessert_sel = 0;
+                        } else {
+                            s_store_menu_open = false;
+                            s_menu_sel = MAIN_MENU_STORE;
+                        }
+                    } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
+                        s_store_menu_open = false;
+                        s_menu_sel = MAIN_MENU_STORE;
+                        (void)voice_button_wait_release_with_timeout(5000);
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+
+                if (s_settings_menu_open) {
+                    if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+                        s_settings_menu_sel = (s_settings_menu_sel + 1) % SETTINGS_MENU_COUNT;
+                    }
+                    if (mkey_evt == BTN_EVENT_KEY_SHORT) {
+                        int sel = (int)s_settings_menu_sel;
+                        if (sel == SETTINGS_MENU_VOLUME) {
+                            s_volume_menu_open = true;
+                            s_volume_menu_sel = 0;
+                        } else if (sel == SETTINGS_MENU_SLEEP) {
+                            s_sleep_menu_open = true;
+                            s_sleep_menu_sel = 0;
+                        } else if (sel == SETTINGS_MENU_LANGUAGE) {
+                            s_settings_menu_open = false;
+                            s_menu_open = false;
+                            s_language_sel = (int)s_ui_language;
+                            s_language_select_open = true;
+                            aura_ui_reset_idle_surface();
+                            aura_ui_mark_dirty();
+                        } else if (sel == SETTINGS_MENU_WIFI) {
+                            s_wifi_menu_open = true;
+                            s_wifi_menu_sel = 0;
+                        } else if (sel == SETTINGS_MENU_UPDATE) {
+                            start_ota_update_from_menu();
+                        } else if (sel == SETTINGS_MENU_ABOUT) {
+                            s_settings_menu_open = false;
+                            s_menu_open = false;
+                            s_about_open = true;
+                            aura_ui_reset_idle_surface();
+                            aura_ui_mark_dirty();
+                        }
+                    } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
+                        s_settings_menu_open = false;
+                        s_menu_sel = MAIN_MENU_SETTINGS;
+                        (void)voice_button_wait_release_with_timeout(5000);
                     }
                     vTaskDelay(pdMS_TO_TICKS(30));
                     continue;
@@ -2789,41 +4450,53 @@ static void input_task(void *arg)
                 }
                 if (mkey_evt == BTN_EVENT_KEY_SHORT) {
                     int sel = (int)s_menu_sel;
-                    if (sel == MAIN_MENU_SHOP) {
-                        s_menu_open = false;
-                        s_shop_open = true;
-                        aura_ui_reset_idle_surface();
-                        s_shop_sel  = 0;
-                        s_shop_saved_outfit = g_state.current_outfit;
+                    if (sel == MAIN_MENU_STORE) {
+                        s_music_ui_open = false;
+                        s_store_menu_open = true;
+                        s_store_menu_sel = 0;
                     } else if (sel == MAIN_MENU_WARDROBE) {
+                        s_music_ui_open = false;
                         s_menu_open = false;
                         s_wardrobe_open  = true;
                         aura_ui_reset_idle_surface();
                         s_wardrobe_sel   = normalize_unlocked_outfit(g_state.current_outfit);
-                    } else if (sel == MAIN_MENU_DESSERT) {
-                        s_menu_open = false;
-                        s_dessert_open = true;
-                        aura_ui_reset_idle_surface();
-                        s_dessert_sel = 0;
-                    } else if (sel == MAIN_MENU_VOLUME) {
-                        s_volume_menu_open = true;
-                        s_volume_menu_sel = 0;
-                    } else if (sel == MAIN_MENU_LANGUAGE) {
-                        s_menu_open = false;
-                        s_language_sel = (int)s_ui_language;
-                        s_language_select_open = true;
-                        aura_ui_reset_idle_surface();
-                        aura_ui_mark_dirty();
-                    } else if (sel == MAIN_MENU_WIFI) {
-                        s_wifi_menu_open = true;
-                        s_wifi_menu_sel = 0;
-                    } else if (sel == MAIN_MENU_UPDATE) {
-                        start_ota_update_from_menu();
+                    } else if (sel == MAIN_MENU_MUSIC) {
+                        s_music_ui_open = true;
+                        if (!music_player_is_active()) {
+                            if (!sd_card_is_mounted()) {
+                                (void)sd_card_init();
+                                (void)music_player_rescan();
+                            }
+                            esp_err_t ret = music_player_request_play_query(
+                                s_selected_music_folder[0] ? s_selected_music_folder : NULL,
+                                NULL, false);
+                            close_all_menus();
+                            aura_ui_reset_idle_surface();
+                            music_player_status_t st = {0};
+                            music_player_get_status(&st);
+                            s_music_list_sel = (st.index >= 0) ? st.index : 0;
+                            s_music_last_playing_idx = st.index;
+                            if (ret != ESP_OK) {
+                                sfx_play(SFX_ERROR);
+                                ui_set_dialogue(sd_card_is_mounted() ? tr_text(&T_MUSIC_NO_FILES)
+                                                                    : tr_text(&T_MUSIC_NO_SD), 30);
+                            }
+                            aura_ui_mark_dirty();
+                        } else {
+                            close_all_menus();
+                            aura_ui_reset_idle_surface();
+                            aura_ui_mark_dirty();
+                        }
+                    } else if (sel == MAIN_MENU_FILE_TRANSFER) {
+                        s_music_ui_open = false;
+                        enter_file_transfer_mode(&ww_listening);
+                    } else if (sel == MAIN_MENU_SETTINGS) {
+                        s_music_ui_open = false;
+                        s_settings_menu_open = true;
+                        s_settings_menu_sel = 0;
                     }
                 } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
-                    s_menu_open = false;
-                    s_volume_menu_open = false;
-                    s_wifi_menu_open = false;
+                    close_all_menus();
                     /* 触发重绘：IDLE 下无脏标记不会刷屏，菜单会残留在屏上 */
                     aura_ui_mark_dirty();
                     /* 等 KEY 松开再离开菜单分支：长按事件在 1s 时触发，此刻
@@ -2847,8 +4520,10 @@ static void input_task(void *arg)
                 } else if (key_evt == BTN_EVENT_KEY_LONG) {
                     s_dessert_open = false;
                     s_menu_open = true;
+                    s_store_menu_open = true;
+                    s_store_menu_sel = STORE_MENU_DESSERT;
                     aura_ui_reset_idle_surface();
-                    s_menu_sel = MAIN_MENU_DESSERT;
+                    s_menu_sel = MAIN_MENU_STORE;
                     aura_ui_mark_dirty();
                 }
                 vTaskDelay(pdMS_TO_TICKS(50));
@@ -2874,12 +4549,12 @@ static void input_task(void *arg)
                         g_state.current_outfit = outfit_idx;
                         s_outfit_pin_md = g_state.month * 100 + g_state.day;
                         aura_companion_state_cache_save();
+                        aura_ui_mark_dirty();
                     } else {
                         int price = s_shop_catalog[s_shop_sel].price;
                         if (g_state.coins >= price) {
                             g_state.coins -= price;
                             g_state.outfit_unlocked |= (1u << outfit_idx);
-                            /* 金币以服务端为准：同一笔回传扣款，否则下次 status_update 会把余额改回去。 */
                             ws_client_send_outfit_purchase(outfit_idx, price,
                                                            renderer_get_outfit_name(outfit_idx));
                             s_shop_open = false;
@@ -2895,14 +4570,16 @@ static void input_task(void *arg)
                         }
                     }
                 } else if (key_evt == BTN_EVENT_KEY_LONG) {
-                    /* 返回上一级菜单，恢复原来的服装 */
+                    /* 返回上一级菜单。商店预览只画不改 g_state，因此不做本地
+                     * “恢复”，以免抹掉浏览期间服务器下发的换装。 */
                     s_shop_open = false;
-                    g_state.current_outfit = s_shop_saved_outfit;
                     s_menu_open = true;
+                    s_store_menu_open = true;
+                    s_store_menu_sel = STORE_MENU_CLOTHES;
                     aura_ui_reset_idle_surface();
                     s_volume_menu_open = false;
                     s_wifi_menu_open = false;
-                    s_menu_sel = MAIN_MENU_SHOP;
+                    s_menu_sel = MAIN_MENU_STORE;
                     aura_ui_mark_dirty();
                 }
                 vTaskDelay(pdMS_TO_TICKS(50));
@@ -2923,6 +4600,7 @@ static void input_task(void *arg)
                     g_state.current_outfit = s_wardrobe_sel;
                     s_outfit_pin_md = g_state.month * 100 + g_state.day; /* 用户指定，今天不再自动换 */
                     aura_companion_state_cache_save();
+                    aura_ui_mark_dirty();
                 } else if (key_evt == BTN_EVENT_KEY_LONG) {
                     s_wardrobe_open = false;
                     s_menu_open = true;
@@ -2939,41 +4617,152 @@ static void input_task(void *arg)
             /* ── 自动换装：无弹窗/帘幕时按时段与天气判定 ────────────── */
             if (s_curtain_tick == 0) {
                 auto_outfit_tick();
+                auto_assets_update_tick();
             }
 
             button_event_t boot_evt = buttons_poll_boot();
-            if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+#if AURA_PANEL_TEST_FIRMWARE
+            /* The panel preview owns the screen, so expose OTA without
+             * requiring the hidden normal menu to be navigated blindly. */
+            if (boot_evt == BTN_EVENT_BOOT_LONG) {
+                ESP_LOGI(TAG, "Panel-test OTA requested by BOOT long press");
+                start_ota_update_from_menu();
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+#endif
+            if (s_music_ui_open || music_player_is_active()) {
+                if (boot_evt == BTN_EVENT_BOOT_SHORT) {
+                    music_player_status_t st = {0};
+                    music_player_get_status(&st);
+                    if (st.count > 1) {
+                        int next_cur = ((int)s_music_list_sel + 1) % st.count;
+                        s_music_list_sel = next_cur;
+                        s_music_cursor_touched_ms = now_ms;
+                    } else if (st.count == 1) {
+                        s_music_list_sel = 0;
+                    }
+                    aura_ui_reset_idle_surface();
+                    aura_ui_mark_dirty();
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+                if (boot_evt == BTN_EVENT_BOOT_LONG) {
+                    log_input_diag("boot_long_open_music_sheet", state, ww_listening);
+                    close_all_menus();
+                    s_menu_open = true;
+                    s_music_menu_open = true;
+                    s_music_menu_sel = 0;
+                    aura_ui_reset_idle_surface();
+                    aura_ui_mark_dirty();
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                }
+
+                if (voice_button_any_pressed()) {
+                    aura_ui_reset_idle_surface();
+                    int64_t press_ms = esp_timer_get_time() / 1000;
+                    bool hold_confirmed = false;
+                    while (true) {
+                        task_wdt_reset_if(wdt_enabled);
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        if (!voice_button_any_pressed()) {
+                            break;
+                        }
+                        if (esp_timer_get_time() / 1000 - press_ms >= PTT_MIN_HOLD_MS) {
+                            hold_confirmed = true;
+                            break;
+                        }
+                    }
+                    if (!hold_confirmed) {
+                        /* Short KEY press -> play selected track or pause/resume current */
+                        if ((esp_timer_get_time() / 1000) - press_ms >= 30) {
+                            music_player_status_t st = {0};
+                            music_player_get_status(&st);
+                            int cursor = (int)s_music_list_sel;
+                            if (st.count > 0 && (!st.active || cursor != st.index) &&
+                                cursor >= 0 && cursor < st.count) {
+                                if (music_player_request_play_index(cursor) == ESP_OK) {
+                                    s_music_last_playing_idx = cursor;
+                                } else {
+                                    sfx_play(SFX_ERROR);
+                                }
+                            } else if (st.paused) {
+                                (void)music_player_request_resume();
+                            } else if (st.active) {
+                                (void)music_player_request_pause();
+                            }
+                            aura_ui_mark_dirty();
+                        }
+                        (void)buttons_poll_key();
+                        vTaskDelay(pdMS_TO_TICKS(30));
+                        continue;
+                    }
+
+                    /* Long KEY press (>= 600ms) -> stop music and exit player to home */
+                    log_input_diag("music_key_long_exit", state, ww_listening);
+                    (void)music_player_request_stop();
+                    s_music_ui_open = false;
+                    close_all_menus();
+                    aura_ui_reset_idle_surface();
+                    aura_ui_mark_dirty();
+                    (void)voice_button_wait_release_with_timeout(5000);
+                    (void)buttons_poll_key();
+                    vTaskDelay(pdMS_TO_TICKS(30));
+                    continue;
+                } else {
+                    button_event_t key_evt = buttons_poll_key();
+                    if (key_evt == BTN_EVENT_KEY_SHORT) {
+                        music_player_status_t st = {0};
+                        music_player_get_status(&st);
+                        int cursor = (int)s_music_list_sel;
+                        if (st.count > 0 && (!st.active || cursor != st.index) &&
+                            cursor >= 0 && cursor < st.count) {
+                            if (music_player_request_play_index(cursor) == ESP_OK) {
+                                s_music_last_playing_idx = cursor;
+                            } else {
+                                sfx_play(SFX_ERROR);
+                            }
+                        } else if (st.paused) {
+                            (void)music_player_request_resume();
+                        } else if (st.active) {
+                            (void)music_player_request_pause();
+                        }
+                        aura_ui_mark_dirty();
+                        vTaskDelay(pdMS_TO_TICKS(30));
+                        continue;
+                    } else if (key_evt == BTN_EVENT_KEY_LONG) {
+                        log_input_diag("music_key_long_exit_evt", state, ww_listening);
+                        (void)music_player_request_stop();
+                        s_music_ui_open = false;
+                        close_all_menus();
+                        aura_ui_reset_idle_surface();
+                        aura_ui_mark_dirty();
+                        vTaskDelay(pdMS_TO_TICKS(30));
+                        continue;
+                    }
+                }
+            } else if (boot_evt == BTN_EVENT_BOOT_SHORT) {
                 log_input_diag("boot_short_open_menu", state, ww_listening);
+                close_all_menus();
                 s_menu_open = true;
-                s_volume_menu_open = false;
-                s_wifi_menu_open = false;
                 s_menu_sel  = 0;
                 aura_ui_reset_idle_surface();
+                aura_ui_mark_dirty();
                 vTaskDelay(pdMS_TO_TICKS(30));
                 continue;
             }
 
-            if (music_player_is_active()) {
-                button_event_t key_evt = buttons_poll_key();
-                if (key_evt == BTN_EVENT_KEY_SHORT) {
-                    if (music_player_toggle_pause() == ESP_OK) {
-                        ui_set_dialogue(music_player_is_paused() ? tr_text(&T_PAUSED) : tr_text(&T_RESUMED), 12);
-                    }
-                    vTaskDelay(pdMS_TO_TICKS(30));
-                    continue;
-                }
-                if (key_evt == BTN_EVENT_KEY_LONG) {
-                    music_player_request_stop();
-                    ui_set_dialogue(tr_text(&T_STOPPED), 12);
-                    vTaskDelay(pdMS_TO_TICKS(30));
-                    continue;
-                }
-            } else if (voice_button_any_pressed()) {
+            if (!music_player_is_active() && voice_button_any_pressed()) {
                 /*
                  * 按住说话：600ms 内不给任何反馈（不进倾听、不出录音条）；
                  * 提前松开 → 播取消音；按满 600ms → 播开始音，再进入录音。
                  * 这样用户听到"滴"声才开口，体感与实际录音起点一致。
                  */
+                /* The information board is a passive idle surface. A key
+                 * press is an interaction even when it ends before the PTT
+                 * threshold, so leave the board immediately and let the
+                 * existing short-press cancel behavior continue below. */
                 aura_ui_reset_idle_surface();
                 int64_t press_ms = esp_timer_get_time() / 1000;
                 bool hold_confirmed = false;
@@ -3039,7 +4828,8 @@ static void input_task(void *arg)
              * 语音播放如果还没结束，就算 FSM 已经因为 5s 超时回到 IDLE，
              * 也不能恢复唤醒词监听，否则会把自己的播报重新录进去。
              */
-            if (audio_is_playing() || ws_client_is_tts_active()) {
+            if (audio_is_playing() || ws_client_is_tts_active() ||
+                (music_player_is_active() && !music_player_is_paused())) {
                 if (ww_listening) {
                     wake_word_stop();
                     wake_word_clear_ring_buffer();
@@ -3050,12 +4840,28 @@ static void input_task(void *arg)
                 continue;
             }
 
+            if (deep_sleep_window) {
+                if (ww_listening) {
+                    wake_word_stop();
+                    wake_word_clear_ring_buffer();
+                    ww_listening = false;
+                    ESP_LOGI(TAG, "Deep sleep window active -> wake word paused (button-only wake)");
+                }
+                if (deep_sleep_standby && !s_wake_i2s_suspended) {
+                    (void)audio_i2s_suspend_wake();
+                    s_wake_i2s_suspended = true;
+                }
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
+
             /* --- 启动 I2S keep-alive 用于唤醒词监听 --- */
             if (ww_available && !wifi_manager_is_provisioning() &&
                 !ww_listening && now_ms >= s_wake_resume_after_ms) {
                 esp_err_t ka_ret = audio_i2s_keep_alive();
                 if (ka_ret == ESP_OK) {
                     ww_listening = true;
+                    s_wake_i2s_suspended = false;
                     wake_word_clear_ring_buffer();
                     wake_word_start();
                     ESP_LOGI(TAG, "Wake word listening started");
@@ -3092,7 +4898,7 @@ static void input_task(void *arg)
                     wake_word_feed(ww_mono_buf, ww_feed_size);
 
                     if (wake_word_detected()) {
-                        ESP_LOGI(TAG, "*** '你好奥拉' detected! Capturing command... ***");
+                        ESP_LOGI(TAG, "*** '你好奥拉/你好欧拉' detected! Capturing command... ***");
 
                         if (!ws_client_is_ready()) {
                             ui_set_dialogue(wifi_manager_is_connected() ? tr_text(&T_CONNECTING) : tr_text(&T_VOICE_OFFLINE), 20);
@@ -3100,7 +4906,7 @@ static void input_task(void *arg)
                         }
 
                         /*
-                         * === "你好奥拉，XXX" 连续拾取模式 ===
+                         * === "豆豆，XXX" 连续拾取模式 ===
                          * 不播提示音，不切状态，直接在这里录音。
                          * I2S 已经在跑 (keep-alive 模式)，继续读就行。
                          *
@@ -3111,11 +4917,11 @@ static void input_task(void *arg)
                         wake_word_stop();
                         ww_listening = false;
 
-                        /* A wake word is an explicit user gesture.  Arm the
-                         * bounded hands-free session; the server still has
-                         * to opt in to each follow-up turn. */
+                        /* A wake word is also an explicit user gesture, so it
+                         * re-arms hands-free continuation for the following
+                         * reply while preserving the legacy single-turn
+                         * protocol when the server does not opt in. */
                         continuous_session_begin();
-
                         /* 切到 LISTENING 状态 (UI 显示录音中) */
                         fsm_handle_event(AURA_EVT_WAKE_WORD);
                         ui_set_dialogue(tr_text(&T_HEARD_WAKE), 30);
@@ -3136,12 +4942,14 @@ static void input_task(void *arg)
                         bool ww_send_started = false;
 
                         /* Step 1: 从 ring buffer 取残留音频 (豆豆说完后到检测那一刻) */
+                        audio_record_dc_filter_reset();
                         int trailing = wake_word_get_trailing_audio(
                             ww_batch_buf, WW_BATCH_MAX_SAMPLES);
                         if (trailing > 0) {
-                            /* 对残留音频也加增益 (跟正常录音一致) */
+                            /* 对残留音频做 DC 滤波并加增益 (跟正常录音一致) */
                             for (int t = 0; t < trailing; t++) {
-                                int32_t s = (int32_t)ww_batch_buf[t] * MIC_SW_GAIN;
+                                int16_t raw = audio_record_dc_filter(ww_batch_buf[t]);
+                                int32_t s = (int32_t)raw * MIC_SW_GAIN;
                                 if (s > 32767) s = 32767;
                                 if (s < -32768) s = -32768;
                                 ww_batch_buf[t] = (int16_t)s;
@@ -3212,8 +5020,9 @@ static void input_task(void *arg)
                             int64_t chunk_energy = 0;
                             int chunk_peak = 0;
                             for (size_t f = 0; f < vad_frames && ww_batch_pos < WW_BATCH_MAX_SAMPLES; f++) {
-                                int32_t sample = (int32_t)ww_i2s_buf[f * MIC_SLOT_COUNT + MIC_CAPTURE_SLOT];
-                                sample *= MIC_SW_GAIN;
+                                int16_t raw = ww_i2s_buf[f * MIC_SLOT_COUNT + MIC_CAPTURE_SLOT];
+                                raw = audio_record_dc_filter(raw);
+                                int32_t sample = (int32_t)raw * MIC_SW_GAIN;
                                 if (sample > 32767) sample = 32767;
                                 if (sample < -32768) sample = -32768;
                                 int16_t pcm_sample = (int16_t)sample;
@@ -3331,6 +5140,11 @@ static void input_task(void *arg)
                                 pcm_upload_abort();
                             }
                             ESP_LOGW(TAG, "No valid speech after wake word, skipping");
+                            /* Wake-word capture starts a hands-free session before
+                             * VAD knows whether the user actually spoke. Always
+                             * clear that session on an empty capture so the next
+                             * wake word can arm a fresh turn. */
+                            continuous_session_end();
                             fsm_handle_event(AURA_EVT_ABORT);
                         }
 
@@ -3391,13 +5205,22 @@ static void input_task(void *arg)
 
         /* ── LISTENING: 录音循环 (toggle: 再按一下停止) ─── */
         if (state == AURA_STATE_LISTENING) {
-            /* A continuation is latched only after the previous reply's TTS
-             * has completed and the server explicitly opted in. */
+            /* A server opt-in is latched by the audio task when the previous
+             * reply's TTS really finishes. Legacy replies leave this false,
+             * so their existing press-to-stop behavior is unchanged. */
             bool continuous_recording = ws_client_take_continuous_listening();
+            if (continuous_recording && s_pending_open_file_transfer) {
+                continuous_session_end();
+                fsm_handle_event(AURA_EVT_ABORT);
+                continue;
+            }
             aura_ui_set_continuous_dialogue(continuous_recording);
             if (continuous_recording) {
                 int64_t session_now_ms = esp_timer_get_time() / 1000;
                 if (!s_continuous_session_active) {
+                    /* Defensive fallback for a reconnect or a late reply:
+                     * only the server's explicit continuation flag can reach
+                     * this branch, so start a bounded session here. */
                     continuous_session_begin();
                     session_now_ms = esp_timer_get_time() / 1000;
                 }
@@ -3416,7 +5239,8 @@ static void input_task(void *arg)
                 ESP_LOGI(TAG, "Hands-free continuation: recording next turn");
             }
             /*
-             * BATCH 模式: 先录完整段到 PSRAM，按一下停止后一次性发送
+             * PTT 模式: 长按达到 600ms 后开始录音，松手立即发送。
+             * 录音提示必须与这个流程一致；这里没有“长按取消”的独立手势。
              */
             audio_record_start_stream();
             ESP_LOGI(TAG, "Recording started (batch mode, click to stop)...");
@@ -3429,6 +5253,7 @@ static void input_task(void *arg)
                 if (!batch_buf) {
                     ESP_LOGE(TAG, "Failed to alloc batch buffer!");
                     audio_record_stop_stream();
+                    continuous_session_end();
                     fsm_handle_event(AURA_EVT_ABORT);
                     continue;
                 }
@@ -3447,18 +5272,23 @@ static void input_task(void *arg)
              * 初次松开就停止；否则保留“再次按下停止”的旧路径。
              * （600ms 长按判定已在 IDLE 分支完成，进到这里的按键会话都是已确认的。）
              */
+            /* A server-directed follow-up starts hands-free. It must never
+             * inherit press/release semantics from the original PTT turn,
+             * even if the key state changes near the TTS-to-listening edge. */
             s_ignore_listening_release = !continuous_recording && voice_button_any_pressed();
 
             bool send_started = pcm_upload_begin(batch_buf, BATCH_MAX_SAMPLES, AURA_SERVER_VAD_DEFAULT);
             if (!send_started) {
                 ESP_LOGE(TAG, "Failed to start button upload session");
                 audio_record_stop_stream();
+                continuous_session_end();
                 fsm_handle_event(AURA_EVT_ABORT);
                 continue;
             }
 
             bool cancel_recording = false;
             bool continuous_exit_requested = false;
+            bool continuous_no_speech = false;
             bool stopped_by_server_vad = false;
             bool continuous_had_speech = false;
             int64_t continuous_last_speech_ms = record_start_ms;
@@ -3474,9 +5304,9 @@ static void input_task(void *arg)
 
                 bool button_pressed = voice_button_any_pressed();
 
-                /* In hands-free mode BOOT opens the menu and the voice key
-                 * exits the session. Neither action should be interpreted as
-                 * press-to-send. */
+                /* BOOT is the menu key on RLCD. During an automatic turn it
+                 * is an explicit escape hatch: abort the current upload and
+                 * return to the menu instead of waiting for VAD. */
                 if (continuous_recording) {
                     button_event_t continuous_boot_evt = buttons_poll_boot();
                     if (continuous_boot_evt == BTN_EVENT_BOOT_SHORT ||
@@ -3509,10 +5339,15 @@ static void input_task(void *arg)
 
                 if (send_started && pcm_upload_take_failure()) {
                     ESP_LOGW(TAG, "Upload stream failed mid-recording → abort turn");
+                    cancel_recording = true;
+                    continuous_session_end();
                     fsm_handle_event(AURA_EVT_ABORT);
                     break;
                 }
 
+                /* The voice key is an explicit escape in automatic listening;
+                 * local VAD alone submits a hands-free turn. Manual PTT keeps
+                 * its established release/click-to-stop behavior below. */
                 if (continuous_recording && button_pressed) {
                     ESP_LOGI(TAG, "Voice key during hands-free recording -> exit");
                     cancel_recording = true;
@@ -3530,6 +5365,10 @@ static void input_task(void *arg)
                         cancel_recording = button_reached_cancel_hold();
                         if (cancel_recording) {
                             ESP_LOGI(TAG, "Button long-press → cancel recording");
+                            continuous_session_end();
+                            if (continuous_recording) {
+                                continuous_exit_requested = true;
+                            }
                             fsm_handle_event(AURA_EVT_ABORT);
                             ui_set_dialogue(tr_text(&T_CANCELLED), 20);
                             button_wait_release();
@@ -3560,32 +5399,32 @@ static void input_task(void *arg)
                     continue;
                 }
 
-                /* TDM 4-slot → mono: 提取 SLOT0 + 软件增益 */
+                /* TDM 4-slot → mono: 提取 SLOT0 + 软件 DC 滤波 + 软件增益 */
                 size_t total_i16 = bytes_read / sizeof(int16_t);
                 size_t frames = total_i16 / MIC_SLOT_COUNT;
+                int64_t sum_sq = 0;
+                int chunk_peak = 0;
+                size_t chunk_samples = 0;
                 for (size_t f = 0; f < frames && batch_pos < BATCH_MAX_SAMPLES; f++) {
-                    int32_t sample = (int32_t)i2s_buf[f * MIC_SLOT_COUNT + MIC_CAPTURE_SLOT];
-                    sample *= MIC_SW_GAIN;
+                    int16_t raw = i2s_buf[f * MIC_SLOT_COUNT + MIC_CAPTURE_SLOT];
+                    raw = audio_record_dc_filter(raw);
+                    int32_t sample = (int32_t)raw * MIC_SW_GAIN;
                     if (sample > 32767) sample = 32767;
                     if (sample < -32768) sample = -32768;
                     int16_t pcm_sample = (int16_t)sample;
                     batch_buf[batch_pos++] = pcm_sample;
+                    int sample_abs = abs((int)pcm_sample);
+                    if (sample_abs > chunk_peak) chunk_peak = sample_abs;
+                    sum_sq += (int64_t)pcm_sample * pcm_sample;
+                    chunk_samples++;
                 }
 
                 if (send_started) {
                     pcm_upload_update(batch_pos);
                 }
 
-                int64_t sum_sq = 0;
-                int chunk_peak = 0;
-                size_t start = (batch_pos > 240) ? batch_pos - 240 : 0;
-                for (size_t j = start; j < batch_pos; j++) {
-                    int sample_abs = batch_buf[j] < 0 ? -(int)batch_buf[j] : (int)batch_buf[j];
-                    if (sample_abs > chunk_peak) chunk_peak = sample_abs;
-                    sum_sq += (int64_t)batch_buf[j] * batch_buf[j];
-                }
-                int rms = (batch_pos > start) ?
-                    (int)sqrt((double)sum_sq / (batch_pos - start)) : 0;
+                int rms = (chunk_samples > 0) ?
+                    (int)sqrt((double)sum_sq / chunk_samples) : 0;
                 int mic_level = rms / 140;
                 if (mic_level > 100) mic_level = 100;
                 if (mic_level < 0) mic_level = 0;
@@ -3596,32 +5435,29 @@ static void input_task(void *arg)
 
                 if (continuous_recording) {
                     int64_t vad_now_ms = esp_timer_get_time() / 1000;
-                    int threshold = continuous_had_speech
-                        ? CONTINUOUS_VAD_SILENCE_THRESHOLD
-                        : CONTINUOUS_VAD_SPEECH_START_RMS;
-                    bool speech_like = rms >= threshold;
-                    if (!continuous_had_speech &&
-                        chunk_peak < CONTINUOUS_VAD_SPEECH_START_PEAK) {
-                        speech_like = false;
-                    }
-
-                    if (speech_like) {
+                    if (vad_now_ms - record_start_ms >= CONTINUOUS_VAD_ECHO_GUARD_MS) {
                         if (!continuous_had_speech) {
                             if (continuous_speech_candidate_ms < 0) {
-                                continuous_speech_candidate_ms = vad_now_ms;
+                                if (rms >= CONTINUOUS_VAD_SPEECH_START_RMS &&
+                                    chunk_peak >= CONTINUOUS_VAD_SPEECH_START_PEAK) {
+                                    continuous_speech_candidate_ms = vad_now_ms;
+                                }
+                            } else if (rms >= CONTINUOUS_VAD_SILENCE_THRESHOLD) {
+                                if (vad_now_ms - continuous_speech_candidate_ms >=
+                                    CONTINUOUS_VAD_MIN_SPEECH_MS) {
+                                    continuous_had_speech = true;
+                                    continuous_last_speech_ms = vad_now_ms;
+                                    ESP_LOGI(TAG,
+                                             "Hands-free VAD speech confirmed after %lld ms (rms=%d peak=%d)",
+                                             (long long)(vad_now_ms - record_start_ms),
+                                             rms, chunk_peak);
+                                }
+                            } else {
+                                continuous_speech_candidate_ms = -1;
                             }
-                            if (vad_now_ms - continuous_speech_candidate_ms >=
-                                CONTINUOUS_VAD_MIN_SPEECH_MS) {
-                                continuous_had_speech = true;
-                                continuous_last_speech_ms = vad_now_ms;
-                                ESP_LOGI(TAG, "Hands-free VAD speech confirmed after %lld ms",
-                                         (long long)(vad_now_ms - record_start_ms));
-                            }
-                        } else {
+                        } else if (rms >= CONTINUOUS_VAD_SILENCE_THRESHOLD) {
                             continuous_last_speech_ms = vad_now_ms;
                         }
-                    } else if (!continuous_had_speech) {
-                        continuous_speech_candidate_ms = -1;
                     }
 
                     if (!continuous_had_speech &&
@@ -3629,7 +5465,7 @@ static void input_task(void *arg)
                         ESP_LOGI(TAG, "Hands-free VAD no speech timeout (%d ms) -> exit",
                                  CONTINUOUS_VAD_NO_SPEECH_MS);
                         cancel_recording = true;
-                        continuous_exit_requested = true;
+                        continuous_no_speech = true;
                         continuous_session_end();
                         fsm_handle_event(AURA_EVT_ABORT);
                         break;
@@ -3657,12 +5493,13 @@ static void input_task(void *arg)
             /* ── 立刻停止录音 & 切到 PROCESSING 状态 ── */
             audio_record_stop_stream();
             g_state.mic_level = 0;
+            aura_ui_set_continuous_dialogue(false);
             if (!stopped_by_server_vad) {
                 stopped_by_server_vad = ws_client_take_server_vad_stop();
             }
-            bool finalized_by_backend = stopped_by_server_vad ||
-                (fsm_get_state() != AURA_STATE_LISTENING);
-            if (!finalized_by_backend) {
+            aura_fsm_state_t st = fsm_get_state();
+            bool finalized_by_backend = stopped_by_server_vad || (!cancel_recording && (st == AURA_STATE_PROCESSING || st == AURA_STATE_SPEAKING));
+            if (!cancel_recording && st == AURA_STATE_LISTENING) {
                 fsm_handle_event(AURA_EVT_VOICE_STOP);  /* 先切状态！用户看到"思考中" */
             }
 
@@ -3677,6 +5514,7 @@ static void input_task(void *arg)
                 if (send_started) {
                     pcm_upload_abort();
                 }
+                continuous_session_end();
                 ws_client_cancel_pending_reply();
                 fsm_handle_event(AURA_EVT_ABORT);
                 ws_client_send_cancel("recording_too_short");
@@ -3690,7 +5528,9 @@ static void input_task(void *arg)
                 if (send_started) {
                     pcm_upload_abort();
                 }
-                if (continuous_exit_requested) {
+                if (continuous_no_speech) {
+                    ws_client_send_cancel("continuous_no_speech");
+                } else if (continuous_exit_requested) {
                     ws_client_send_cancel("continuous_exit");
                 }
             } else if (finalized_by_backend) {
@@ -3708,6 +5548,7 @@ static void input_task(void *arg)
                     pcm_upload_abort();
                 }
                 ESP_LOGW(TAG, "No audio, skipping");
+                continuous_session_end();
                 fsm_handle_event(AURA_EVT_ABORT);
             }
 
@@ -3721,6 +5562,7 @@ static void input_task(void *arg)
             static int processing_ticks = 0;
             if (pcm_upload_take_failure()) {
                 ESP_LOGW(TAG, "Upload failure detected in PROCESSING → abort");
+                continuous_session_end();
                 ws_client_cancel_pending_reply();
                 fsm_handle_event(AURA_EVT_ABORT);
                 processing_ticks = 0;
@@ -3733,6 +5575,7 @@ static void input_task(void *arg)
             button_event_t cancel_evt = buttons_poll_key();
             if (cancel_evt == BTN_EVENT_KEY_SHORT || boot_cancel_evt == BTN_EVENT_BOOT_SHORT) {
                 ESP_LOGW(TAG, "Button pressed during PROCESSING — cancelling!");
+                continuous_session_end();
                 ws_client_cancel_pending_reply();
                 fsm_handle_event(AURA_EVT_ABORT);
                 ui_set_dialogue(tr_text(&T_CANCELLED), 20);
@@ -3746,18 +5589,19 @@ static void input_task(void *arg)
                 }
                 continue;
             }
-
+            
             /* 超时 30 秒 (300 × 100ms)，避免坏 turn 卡住整机交互 */
             if (processing_ticks > PROCESSING_TIMEOUT_TICKS) {
                 ESP_LOGW(TAG, "PROCESSING timeout (30s) — returning to IDLE");
+                continuous_session_end();
                 ws_client_cancel_pending_reply();
                 fsm_handle_event(AURA_EVT_ABORT);
                 processing_ticks = 0;
                 continue;
             }
-
+            
             vTaskDelay(pdMS_TO_TICKS(100));
-
+            
             /* 如果 FSM 已经不是 PROCESSING 了 (被 ws 回调改变)，重置计数 */
             if (fsm_get_state() != AURA_STATE_PROCESSING) {
                 processing_ticks = 0;
@@ -3777,6 +5621,18 @@ void app_main(void)
     ESP_ERROR_CHECK(es8311_prepare_pa_muted());
     ESP_LOGI(TAG, "=== Aura 豆豆 Starting ===");
 
+    /* Boot forensics banner: which image is actually running and whether it
+     * survived rollback. Read this from the serial log (or the hello frame's
+     * ota_state field) when diagnosing suspected OTA rollbacks. */
+    {
+        const esp_app_desc_t *app = esp_app_get_description();
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        ESP_LOGI(TAG, "boot fw=%s partition=%s ota_state=%s",
+                 app && app->version[0] ? app->version : "?",
+                 running && running->label[0] ? running->label : "?",
+                 ota_update_state_string());
+    }
+
     // PSRAM 检查
     if (esp_psram_is_initialized()) {
         ESP_LOGI(TAG, "PSRAM: %zu bytes available", esp_psram_get_size());
@@ -3791,6 +5647,28 @@ void app_main(void)
         nvs_flash_init();
     }
     aura_ui_load_idle_minutes();
+    aura_ui_sleep_timeout_init();
+    audio_volume_load();
+    deep_sleep_schedule_load();
+
+#ifdef CONFIG_PM_ENABLE
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = 240,
+        .min_freq_mhz = 80,
+        .light_sleep_enable = false,
+    };
+    esp_err_t pm_ret = esp_pm_configure(&pm_cfg);
+    if (pm_ret == ESP_OK) {
+        if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "aura_active", &s_pm_cpu_lock) == ESP_OK &&
+            s_pm_cpu_lock) {
+            esp_pm_lock_acquire(s_pm_cpu_lock);
+            s_pm_cpu_lock_held = true;
+        }
+        ESP_LOGI(TAG, "CPU DFS configured: 80-240 MHz");
+    } else {
+        ESP_LOGW(TAG, "esp_pm_configure failed: 0x%x", pm_ret);
+    }
+#endif
 
     // I2C 总线
     ESP_ERROR_CHECK(i2c_bus_init());
@@ -3821,11 +5699,21 @@ void app_main(void)
         ESP_LOGI(TAG, "CN16 font loaded OK");
     }
 
+#if AURA_DITHER_TEST_FIRMWARE
+    /* Do not start audio, networking, sensors, or the normal input pipeline. */
+    create_task_checked(dither_test_task, "dither_test", TASK_DISPLAY_STACK,
+                        TASK_DISPLAY_PRIO, 1);
+    ESP_LOGW(TAG, "Dither test task started; normal Aura tasks are disabled");
+    return;
+#endif
+
     // SD 卡（可选，作为备用存储）
     sd_card_init();
 
     // 事件组
     g_event_group = xEventGroupCreate();
+    s_ui_ctrl_queue = xQueueCreate(8, sizeof(ws_ui_command_t));
+    ws_client_set_ui_control_cb(on_ws_ui_control);
 
     // 初始化状态机
     fsm_init(on_fsm_transition);
@@ -3841,8 +5729,11 @@ void app_main(void)
     memset(&g_state, 0, sizeof(g_state));
     ui_language_load();
     ws_client_set_language(ui_language_code());
+    ws_client_set_uplink_busy_fn(pcm_upload_is_busy);
     g_state.current_pose = esp_random() % 2;  // 待机姿势随机 0/1
     g_state.wifi_strength = 0;
+    g_state.battery_valid = false;
+    g_state.battery_percent = 0;
     g_state.temperature = 23.5f;
     g_state.hour = 14;
     g_state.minute = 30;

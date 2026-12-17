@@ -23,18 +23,20 @@ Run from `firmware/esp32` after `idf.py build`:
 
 ```bash
 python tools/make_ota_release.py \
-  --version 0.19.0 \
-  --assets-version 0.19.0 \
+  --version 0.20.0 \
+  --assets-version 0.20.0 \
   --base-url https://updates.example.com/aura/stable \
   --asset scenes/outside_park.bin \
   --asset scenes/outside_mall.bin \
-  --output releases/ota/0.19.0
+  --output releases/ota/0.20.0
 ```
 
 Omit `--asset` when a release changes only the application. Publish the
 generated files under `/firmware/stable/`, uploading artifacts first and
 replacing `manifest.json` last. Publishing the manifest last prevents devices
 from seeing a release whose payloads are not yet available.
+
+See `THIRD_PARTY_NOTICES.md` and `licenses/` for third-party font and library attributions included in this firmware build.
 
 Configure the same host in `idf.py menuconfig` under **Aura Lily**:
 

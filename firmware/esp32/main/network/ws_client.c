@@ -19,6 +19,8 @@
 #include "audio/opus_decode_bridge.h"
 #include "sfx.h"
 #include "music_player.h"
+#include "file_server.h"
+#include "sd_card.h"
 #include "state_helpers.h"
 #include "wifi_manager.h"
 #include "esp_websocket_client.h"
@@ -40,10 +42,13 @@
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #include "lwip/inet.h"
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 
 static const char *TAG = "ws";
+static portMUX_TYPE s_ui_control_mux = portMUX_INITIALIZER_UNLOCKED;
+static ws_ui_control_cb_t s_ui_control_cb = NULL;
 
 static esp_websocket_client_handle_t s_client = NULL;
 static esp_transport_handle_t s_wss_transport = NULL;
@@ -123,6 +128,7 @@ static bool    s_pending_continue_listening = false;
 static bool    s_active_continue_listening_after_tts = false;
 static volatile bool s_continuous_listening_pending = false;
 static volatile bool s_continuous_listening_enabled = true;
+static bool (*s_uplink_busy_fn)(void) = NULL;
 static int     s_active_tts_stream_id = 0;
 static uint32_t s_active_tts_turn_id = 0;
 static bool    s_tts_stream_started = false;
@@ -191,6 +197,7 @@ typedef struct {
 } ws_uri_parts_t;
 
 /* ── forward declarations ─────────────────── */
+
 static void handle_server_message(const char *json_str, int len);
 static void ws_sanitize_dialogue_text(const char *text, char *out, size_t out_size);
 static void ws_show_connection_notice(const char *text);
@@ -611,6 +618,42 @@ static esp_err_t ws_send_hello(void)
     cJSON_AddBoolToObject(caps, "single_device", true);
     cJSON_AddBoolToObject(caps, "set_sleep_timeout", true);
 
+    sd_card_music_status_t music_status = {0};
+    sd_card_get_music_status(&music_status);
+    cJSON_AddBoolToObject(caps, "sd_mounted", music_status.sd_mounted);
+    cJSON_AddBoolToObject(caps, "music_dir_exists", music_status.music_dir_exists);
+    cJSON_AddNumberToObject(caps, "music_file_count", music_status.music_file_count);
+    cJSON_AddBoolToObject(caps, "scene_control", true);
+    cJSON_AddBoolToObject(caps, "outfit_control", true);
+    cJSON_AddBoolToObject(caps, "music_control", true);
+    cJSON_AddBoolToObject(caps, "volume_control", true);
+    cJSON_AddBoolToObject(caps, "brightness_control", false);
+    cJSON_AddBoolToObject(caps, "language_control", true);
+    cJSON_AddBoolToObject(caps, "sleep_timeout_control", true);
+    cJSON_AddBoolToObject(caps, "ui_control", true);
+    cJSON_AddBoolToObject(caps, "file_server_active", file_server_mode_is_active());
+    cJSON *actions = cJSON_AddArrayToObject(caps, "device_actions");
+    if (actions) {
+        cJSON_AddItemToArray(actions, cJSON_CreateString("set_scene"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("set_outfit"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("set_language"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("set_volume"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("get_volume"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("set_sleep_timeout"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("get_sleep_timeout"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("list_music"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("list_music_folders"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("get_music_status"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("play_music"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("pause_music"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("resume_music"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("stop_music"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("next_music"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("prev_music"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("set_music_mode"));
+        cJSON_AddItemToArray(actions, cJSON_CreateString("ui_control"));
+    }
+
     char *payload = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!payload) {
@@ -624,6 +667,10 @@ static esp_err_t ws_send_hello(void)
 
 static void play_error_sfx_throttled(void)
 {
+    if (music_player_is_active() || audio_is_playing()) {
+        ESP_LOGI(TAG, "Suppressing connection error SFX while music/audio is active");
+        return;
+    }
     int64_t now = esp_timer_get_time() / 1000;
     if (now < s_connection_sfx_silent_until_ms) {
         ESP_LOGI(TAG, "Suppressing connection error SFX during TTS recovery window");
@@ -651,7 +698,7 @@ static void ws_show_connection_notice(const char *text)
 {
     const char *msg = (text && text[0] != '\0') ? text : "连接中...";
 
-    if (fsm_get_state() != AURA_STATE_IDLE) {
+    if (fsm_get_state() != AURA_STATE_IDLE || music_player_is_active()) {
         return;
     }
 
@@ -2017,6 +2064,16 @@ esp_err_t ws_client_connect(void)
     return esp_websocket_client_start(s_client);
 }
 
+void ws_client_set_uplink_busy_fn(bool (*fn)(void))
+{
+    s_uplink_busy_fn = fn;
+}
+
+static bool ws_uplink_is_busy(void)
+{
+    return s_uplink_busy_fn ? s_uplink_busy_fn() : false;
+}
+
 void ws_client_loop(void)
 {
     if (s_ota_paused) return;
@@ -2046,7 +2103,9 @@ void ws_client_loop(void)
     int64_t now = esp_timer_get_time() / 1000;
 
     /* 心跳 */
-    if (now - s_last_heartbeat > HEARTBEAT_INTERVAL_MS) {
+    aura_fsm_state_t activity = fsm_get_state();
+    bool uplink_busy = (activity == AURA_STATE_LISTENING) || ws_uplink_is_busy();
+    if (!uplink_busy && now - s_last_heartbeat > HEARTBEAT_INTERVAL_MS) {
         char buf[256];
         s_heartbeat_seq++;
         snprintf(
@@ -2191,6 +2250,13 @@ const char *ws_client_device_id(void)
 const char *ws_client_boot_id(void)
 {
     return s_boot_id;
+}
+
+void ws_client_set_ui_control_cb(ws_ui_control_cb_t cb)
+{
+    portENTER_CRITICAL(&s_ui_control_mux);
+    s_ui_control_cb = cb;
+    portEXIT_CRITICAL(&s_ui_control_mux);
 }
 
 void ws_client_set_language(const char *language)
@@ -2419,6 +2485,9 @@ esp_err_t ws_client_send_pcm(const uint8_t *pcm, size_t len)
 
 esp_err_t ws_client_send_button(button_event_t evt)
 {
+    if (ws_uplink_is_busy()) {
+        return ESP_OK;
+    }
     char buf[128];
     const char *btn_name = "unknown";
     switch (evt) {
@@ -2435,6 +2504,9 @@ esp_err_t ws_client_send_button(button_event_t evt)
 
 esp_err_t ws_client_send_gpio_diag(int pin, int old_level, int new_level)
 {
+    if (ws_uplink_is_busy()) {
+        return ESP_OK;
+    }
     char buf[160];
     snprintf(buf, sizeof(buf),
              "{\"type\":\"gpio_diag\",\"payload\":{\"pin\":%d,\"old\":%d,\"new\":%d}}",
@@ -2444,6 +2516,9 @@ esp_err_t ws_client_send_gpio_diag(int pin, int old_level, int new_level)
 
 esp_err_t ws_client_send_gpio_snapshot(const char *label, int key_level, int boot_level)
 {
+    if (ws_uplink_is_busy()) {
+        return ESP_OK;
+    }
     char buf[192];
     snprintf(buf, sizeof(buf),
              "{\"type\":\"gpio_snapshot\",\"payload\":{\"label\":\"%s\",\"key\":%d,\"boot\":%d}}",
@@ -2487,7 +2562,7 @@ static void ws_process_queued_event(int32_t id, esp_websocket_event_data_t *ws_d
         int64_t now_ms = esp_timer_get_time() / 1000;
         s_last_disconnect_ms = now_ms;
         bool media_active = ws_tts_or_audio_active();
-        if (media_active) {
+        if (media_active || music_player_is_active()) {
             s_connection_sfx_silent_until_ms =
                 now_ms + CONNECTION_SFX_SUPPRESS_AFTER_TTS_DISCONNECT_MS;
         }
@@ -2587,6 +2662,553 @@ static void ws_process_queued_event(int32_t id, esp_websocket_event_data_t *ws_d
 /* ================================================================== */
 /*  Parse incoming server messages                                    */
 /* ================================================================== */
+
+/* ================================================================== */
+/*  Device actions (action / device_action -> action_result)          */
+/* ================================================================== */
+
+static bool ws_action_state_version(const cJSON *payload, int *state_version)
+{
+    const cJSON *value = payload ? cJSON_GetObjectItem(payload, "state_version") : NULL;
+    if (!value) {
+        if (state_version) *state_version = 1;
+        return true;
+    }
+    if (!cJSON_IsNumber(value) ||
+        value->valuedouble < 1.0 || value->valuedouble > (double)INT_MAX) {
+        return false;
+    }
+    int parsed = (int)value->valuedouble;
+    if ((double)parsed != value->valuedouble) {
+        return false;
+    }
+    if (state_version) {
+        *state_version = parsed;
+    }
+    return true;
+}
+
+static bool ws_action_volume(const cJSON *payload, int *volume)
+{
+    const cJSON *value = payload ? cJSON_GetObjectItem(payload, "volume") : NULL;
+    if (!value || !cJSON_IsNumber(value) ||
+        value->valuedouble < 0.0 || value->valuedouble > 100.0) {
+        return false;
+    }
+    int parsed = (int)value->valuedouble;
+    if ((double)parsed != value->valuedouble) {
+        return false;
+    }
+    if (volume) *volume = parsed;
+    return true;
+}
+
+static bool ws_action_sleep_timeout(const cJSON *payload, int *minutes)
+{
+    const cJSON *value = payload ? cJSON_GetObjectItem(payload, "minutes") : NULL;
+    if (!value || !cJSON_IsNumber(value) ||
+        value->valuedouble < 1.0 || value->valuedouble > 120.0) {
+        return false;
+    }
+    int parsed = (int)value->valuedouble;
+    if ((double)parsed != value->valuedouble) {
+        return false;
+    }
+    if (minutes) *minutes = parsed;
+    return true;
+}
+
+static int ws_action_outfit_index(const cJSON *payload)
+{
+    if (!payload) return -1;
+    const cJSON *outfit_id = cJSON_GetObjectItem(payload, "outfit_id");
+    if (outfit_id && cJSON_IsNumber(outfit_id) &&
+        outfit_id->valuedouble >= 0.0 && outfit_id->valuedouble <= 8.0) {
+        int parsed = (int)outfit_id->valuedouble;
+        if ((double)parsed == outfit_id->valuedouble) return parsed;
+    }
+
+    const cJSON *outfit = outfit_id;
+    if (!outfit || !cJSON_IsString(outfit)) outfit = cJSON_GetObjectItem(payload, "outfit");
+    if (!outfit || !cJSON_IsString(outfit)) outfit = cJSON_GetObjectItem(payload, "slug");
+    if (!outfit || !cJSON_IsString(outfit)) return -1;
+
+    static const char *const outfit_slugs[] = {
+        "pajama", "dress", "nightdress", "casual_a", "professional",
+        "winter", "qipao", "mamian", "hanfu",
+    };
+    if (strcmp(outfit->valuestring, "casual_b") == 0) return 4;
+    for (size_t index = 0; index < sizeof(outfit_slugs) / sizeof(outfit_slugs[0]); ++index) {
+        if (strcmp(outfit->valuestring, outfit_slugs[index]) == 0) return (int)index;
+    }
+    return -1;
+}
+
+static const char *ws_music_mode_name(music_mode_t mode)
+{
+    switch (mode) {
+        case MUSIC_MODE_SHUFFLE:    return "shuffle";
+        case MUSIC_MODE_REPEAT_ONE: return "repeat_one";
+        case MUSIC_MODE_SEQUENTIAL:
+        default:                    return "sequential";
+    }
+}
+
+static bool ws_parse_music_mode(const char *str, music_mode_t *out)
+{
+    if (!str || !out) return false;
+    if (strcmp(str, "sequential") == 0 || strcmp(str, "order") == 0 ||
+        strcmp(str, "loop") == 0 || strcmp(str, "all") == 0) {
+        *out = MUSIC_MODE_SEQUENTIAL;
+        return true;
+    }
+    if (strcmp(str, "shuffle") == 0 || strcmp(str, "random") == 0) {
+        *out = MUSIC_MODE_SHUFFLE;
+        return true;
+    }
+    if (strcmp(str, "repeat_one") == 0 || strcmp(str, "single") == 0 ||
+        strcmp(str, "single_loop") == 0 || strcmp(str, "repeat") == 0) {
+        *out = MUSIC_MODE_REPEAT_ONE;
+        return true;
+    }
+    return false;
+}
+
+static void ws_add_music_status_detail(cJSON *detail)
+{
+    if (!detail) return;
+    music_player_status_t st = {0};
+    music_player_get_status(&st);
+    const char *track = st.title[0] ? st.title : music_player_current_track();
+    cJSON_AddStringToObject(detail, "track", track ? track : "");
+    cJSON_AddStringToObject(detail, "title", st.title);
+    cJSON_AddStringToObject(detail, "folder", st.folder);
+    cJSON_AddStringToObject(detail, "mode", ws_music_mode_name(st.mode));
+    cJSON_AddBoolToObject(detail, "active", st.active);
+    cJSON_AddBoolToObject(detail, "paused", st.paused);
+    cJSON_AddNumberToObject(detail, "index", st.index);
+    cJSON_AddNumberToObject(detail, "count", st.count);
+    cJSON_AddNumberToObject(detail, "elapsed_ms", (double)st.elapsed_ms);
+    cJSON_AddNumberToObject(detail, "duration_ms", (double)st.duration_ms);
+}
+
+static const char *ws_json_nonempty_string(const cJSON *obj, const char *key)
+{
+    if (!obj || !key) return NULL;
+    const cJSON *item = cJSON_GetObjectItem(obj, key);
+    if (item && cJSON_IsString(item) && item->valuestring && item->valuestring[0] != '\0') {
+        return item->valuestring;
+    }
+    return NULL;
+}
+
+static bool ws_invoke_ui_control_cb(ws_ui_command_t cmd)
+{
+    ws_ui_control_cb_t cb = NULL;
+    portENTER_CRITICAL(&s_ui_control_mux);
+    cb = s_ui_control_cb;
+    portEXIT_CRITICAL(&s_ui_control_mux);
+    if (!cb) return false;
+    cb(cmd);
+    return true;
+}
+
+static bool ws_handle_music_step_action(
+    esp_err_t (*step_fn)(void),
+    const char *invalid_state_code,
+    cJSON *detail,
+    const char **status,
+    const char **code)
+{
+    if (file_server_mode_is_active()) {
+        *status = "failed";
+        *code = "file_server_active";
+        cJSON_AddStringToObject(detail, "reason", "file_transfer_active");
+        return false;
+    }
+    if (!sd_card_is_mounted()) {
+        *status = "failed";
+        *code = "no_sd_card";
+        return false;
+    }
+    esp_err_t ret = step_fn();
+    if (ret == ESP_OK) {
+        ws_add_music_status_detail(detail);
+        return true;
+    }
+    *status = "failed";
+    if (file_server_mode_is_active()) {
+        *code = "file_server_active";
+        cJSON_AddStringToObject(detail, "reason", "file_transfer_active");
+    } else if (ret == ESP_ERR_NOT_FOUND) {
+        *code = "no_audio_files";
+    } else {
+        *code = invalid_state_code;
+    }
+    return false;
+}
+
+static void ws_send_action_result(
+    const char *action_id,
+    const char *action,
+    const char *status,
+    const char *code,
+    const cJSON *detail,
+    int state_version)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "type", "action_result");
+    cJSON_AddStringToObject(root, "action_id", action_id ? action_id : "");
+    cJSON_AddStringToObject(root, "action", action ? action : "");
+    cJSON_AddStringToObject(root, "status", status ? status : "failed");
+    cJSON_AddStringToObject(root, "code", code ? code : "invalid_action");
+    cJSON_AddNumberToObject(root, "timestamp_ms", (double)(esp_timer_get_time() / 1000));
+    if (state_version > 0) {
+        cJSON_AddNumberToObject(root, "state_version", state_version);
+    }
+    if (detail && cJSON_IsObject(detail)) {
+        cJSON *copy = cJSON_Duplicate(detail, true);
+        if (copy) cJSON_AddItemToObject(root, "detail", copy);
+    } else {
+        cJSON_AddObjectToObject(root, "detail");
+    }
+
+    char *text = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!text) return;
+    esp_err_t result = ws_client_send_text_timeout(text, WS_CONTROL_SEND_TIMEOUT_MS);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "Failed sending action_result action=%s code=%s err=%s",
+                 action ? action : "", code ? code : "", esp_err_to_name(result));
+    }
+    cJSON_free(text);
+}
+
+static void ws_handle_device_action(const cJSON *root)
+{
+    const cJSON *action_id = root ? cJSON_GetObjectItem(root, "action_id") : NULL;
+    const cJSON *action = root ? cJSON_GetObjectItem(root, "action") : NULL;
+    const cJSON *payload = root ? cJSON_GetObjectItem(root, "payload") : NULL;
+    const char *action_id_value = action_id && cJSON_IsString(action_id) ? action_id->valuestring : "";
+    const char *action_value = action && cJSON_IsString(action) ? action->valuestring : "";
+    if (!action_id_value[0] || !action_value[0] || !payload || !cJSON_IsObject(payload)) {
+        ws_send_action_result(action_id_value, action_value, "failed", "invalid_action", NULL, 0);
+        return;
+    }
+
+    int state_version = 0;
+    if (!ws_action_state_version(payload, &state_version)) {
+        ws_send_action_result(action_id_value, action_value, "failed", "missing_state_version", NULL, 0);
+        return;
+    }
+
+    cJSON *detail = cJSON_CreateObject();
+    if (!detail) {
+        ws_send_action_result(action_id_value, action_value, "failed", "out_of_memory", NULL, 0);
+        return;
+    }
+
+    const char *status = "ok";
+    const char *code = "ok";
+    bool applied = false;
+    if (strcmp(action_value, "set_scene") == 0) {
+        const cJSON *scene = cJSON_GetObjectItem(payload, "scene");
+        int scene_index = scene && cJSON_IsString(scene) ? msg_scene_to_index(scene->valuestring) : -1;
+        if (scene_index < 0) {
+            status = "failed";
+            code = "invalid_scene";
+        } else {
+            if (scene_index != g_state.current_scene) {
+                g_state.current_scene = scene_index;
+                aura_ui_reset_idle_surface();
+                aura_ui_mark_dirty();
+            }
+            cJSON_AddStringToObject(detail, "scene", scene->valuestring);
+            applied = true;
+        }
+    } else if (strcmp(action_value, "set_outfit") == 0) {
+        int outfit_index = ws_action_outfit_index(payload);
+        if (outfit_index < 0) {
+            status = "failed";
+            code = "invalid_outfit";
+        } else {
+            g_state.outfit_unlocked |= (1u << outfit_index);
+            g_state.current_outfit = outfit_index;
+            aura_companion_state_cache_save();
+            aura_ui_reset_idle_surface();
+            aura_ui_mark_dirty();
+            cJSON_AddNumberToObject(detail, "outfit_id", outfit_index);
+            applied = true;
+        }
+    } else if (strcmp(action_value, "set_language") == 0) {
+        const cJSON *language = cJSON_GetObjectItem(payload, "language");
+        if (!language || !cJSON_IsString(language) ||
+            !aura_ui_set_language_from_server(language->valuestring)) {
+            status = "failed";
+            code = "invalid_language";
+        } else {
+            cJSON_AddStringToObject(detail, "language", language->valuestring);
+            applied = true;
+        }
+    } else if (strcmp(action_value, "set_volume") == 0) {
+        int volume = 0;
+        if (!ws_action_volume(payload, &volume) ||
+            !aura_ui_set_output_volume_from_server(volume)) {
+            status = "failed";
+            code = "invalid_volume";
+        } else {
+            cJSON_AddNumberToObject(detail, "volume", aura_ui_output_volume_from_server());
+            applied = true;
+        }
+    } else if (strcmp(action_value, "get_volume") == 0) {
+        cJSON_AddNumberToObject(detail, "volume", aura_ui_output_volume_from_server());
+        applied = true;
+    } else if (strcmp(action_value, "set_sleep_timeout") == 0) {
+        int minutes = 0;
+        if (!ws_action_sleep_timeout(payload, &minutes)) {
+            status = "failed";
+            code = "invalid_sleep_timeout";
+        } else if (!aura_ui_set_sleep_timeout_minutes(minutes)) {
+            status = "failed";
+            code = "sleep_timeout_save_failed";
+        } else {
+            code = "sleep_timeout_set";
+            cJSON_AddNumberToObject(detail, "minutes", aura_ui_get_sleep_timeout_minutes());
+            applied = true;
+        }
+    } else if (strcmp(action_value, "get_sleep_timeout") == 0) {
+        cJSON_AddNumberToObject(detail, "minutes", aura_ui_get_sleep_timeout_minutes());
+        applied = true;
+    } else if (strcmp(action_value, "list_music") == 0) {
+        sd_card_music_listing_t listing = {0};
+        sd_card_list_music_files(&listing);
+        if (!listing.status.sd_mounted) {
+            status = "failed";
+            code = "no_sd_card";
+        } else if (!listing.status.music_dir_exists) {
+            status = "failed";
+            code = "no_music_dir";
+        } else {
+            music_player_status_t mst = {0};
+            music_player_get_status(&mst);
+            if (!mst.active && mst.count == 0 && !file_server_mode_is_active()) {
+                (void)music_player_rescan();
+                music_player_get_status(&mst);
+            }
+            char folders[16][64] = {{0}};
+            int folder_count = music_player_list_folders(folders, 16);
+            int total_count = mst.count > (int)listing.status.music_file_count
+                ? mst.count : (int)listing.status.music_file_count;
+            if (total_count == 0) {
+                status = "failed";
+                code = "no_audio_files";
+            } else {
+                cJSON_AddNumberToObject(detail, "music_file_count", total_count);
+                cJSON_AddNumberToObject(detail, "count", total_count);
+                cJSON *files = cJSON_AddArrayToObject(detail, "files");
+                cJSON *folder_arr = cJSON_AddArrayToObject(detail, "folders");
+                if (!files || !folder_arr) {
+                    status = "failed";
+                    code = "out_of_memory";
+                } else {
+                    for (uint16_t index = 0; index < listing.listed_file_count; ++index) {
+                        cJSON_AddItemToArray(files, cJSON_CreateString(listing.files[index]));
+                    }
+                    for (int i = 0; i < folder_count; ++i) {
+                        if (folders[i][0] != '\0') {
+                            cJSON_AddItemToArray(folder_arr, cJSON_CreateString(folders[i]));
+                        }
+                    }
+                    cJSON_AddStringToObject(detail, "current_folder", mst.folder);
+                    applied = true;
+                }
+            }
+        }
+    } else if (strcmp(action_value, "list_music_folders") == 0) {
+        if (!sd_card_is_mounted()) {
+            status = "failed";
+            code = "no_sd_card";
+        } else {
+            sd_card_music_status_t music_status = {0};
+            sd_card_get_music_status(&music_status);
+            if (!music_status.music_dir_exists) {
+                status = "failed";
+                code = "no_music_dir";
+            } else {
+                char folders[16][64] = {{0}};
+                int folder_count = music_player_list_folders(folders, 16);
+                cJSON *arr = cJSON_AddArrayToObject(detail, "folders");
+                if (!arr) {
+                    status = "failed";
+                    code = "out_of_memory";
+                } else {
+                    int non_empty_count = 0;
+                    for (int i = 0; i < folder_count; ++i) {
+                        if (folders[i][0] != '\0') {
+                            cJSON_AddItemToArray(arr, cJSON_CreateString(folders[i]));
+                            non_empty_count++;
+                        }
+                    }
+                    music_player_status_t mst = {0};
+                    music_player_get_status(&mst);
+                    cJSON_AddNumberToObject(detail, "count", non_empty_count);
+                    cJSON_AddStringToObject(detail, "current_folder", mst.folder);
+                    cJSON_AddNumberToObject(detail, "music_file_count", mst.count);
+                    applied = true;
+                }
+            }
+        }
+    } else if (strcmp(action_value, "get_music_status") == 0) {
+        ws_add_music_status_detail(detail);
+        cJSON_AddBoolToObject(detail, "sd_mounted", sd_card_is_mounted());
+        cJSON_AddBoolToObject(detail, "file_server_active", file_server_mode_is_active());
+        applied = true;
+    } else if (strcmp(action_value, "play_music") == 0) {
+        if (file_server_mode_is_active()) {
+            status = "failed";
+            code = "file_server_active";
+            cJSON_AddStringToObject(detail, "reason", "file_transfer_active");
+        } else if (!sd_card_is_mounted()) {
+            status = "failed";
+            code = "no_sd_card";
+        } else {
+            const char *folder_val = ws_json_nonempty_string(payload, "folder");
+            if (!folder_val) {
+                const char *dir_val = ws_json_nonempty_string(payload, "directory");
+                if (dir_val && strcmp(dir_val, "music") != 0) folder_val = dir_val;
+            }
+            if (folder_val && (strcmp(folder_val, "全部") == 0 || strcmp(folder_val, "all") == 0)) {
+                folder_val = NULL;
+            }
+            const char *query_val = ws_json_nonempty_string(payload, "query");
+            if (!query_val) query_val = ws_json_nonempty_string(payload, "track");
+            if (!query_val) query_val = ws_json_nonempty_string(payload, "song");
+            if (!query_val) query_val = ws_json_nonempty_string(payload, "title");
+
+            esp_err_t ret = music_player_request_play_query(folder_val, query_val, true);
+            if (ret == ESP_OK) {
+                cJSON_AddBoolToObject(detail, "queued", true);
+                ws_add_music_status_detail(detail);
+                applied = true;
+            } else if (file_server_mode_is_active()) {
+                status = "failed";
+                code = "file_server_active";
+                cJSON_AddStringToObject(detail, "reason", "file_transfer_active");
+            } else if (!sd_card_is_mounted()) {
+                status = "failed";
+                code = "no_sd_card";
+            } else if (ret == ESP_ERR_INVALID_STATE) {
+                sd_card_music_status_t music_status = {0};
+                sd_card_get_music_status(&music_status);
+                status = "failed";
+                code = !music_status.music_dir_exists ? "no_music_dir" : "storage_locked";
+            } else if (ret == ESP_ERR_NOT_FOUND) {
+                sd_card_music_status_t music_status = {0};
+                sd_card_get_music_status(&music_status);
+                status = "failed";
+                if (!music_status.music_dir_exists) {
+                    code = "no_music_dir";
+                } else if (query_val) {
+                    code = "track_not_found";
+                    cJSON_AddStringToObject(detail, "query", query_val);
+                    if (folder_val) cJSON_AddStringToObject(detail, "folder", folder_val);
+                } else if (folder_val) {
+                    code = "folder_not_found";
+                    cJSON_AddStringToObject(detail, "folder", folder_val);
+                } else {
+                    code = "no_audio_files";
+                }
+            } else {
+                status = "failed";
+                code = "playback_queue_failed";
+            }
+        }
+    } else if (strcmp(action_value, "pause_music") == 0) {
+        if (!music_player_is_active() || music_player_request_pause() != ESP_OK) {
+            status = "failed";
+            code = "music_not_active";
+        } else {
+            ws_add_music_status_detail(detail);
+            applied = true;
+        }
+    } else if (strcmp(action_value, "resume_music") == 0) {
+        applied = ws_handle_music_step_action(
+            music_player_request_resume, "music_not_paused", detail, &status, &code);
+    } else if (strcmp(action_value, "stop_music") == 0) {
+        if (music_player_request_stop() != ESP_OK) {
+            status = "failed";
+            code = "stop_failed";
+        } else {
+            ws_add_music_status_detail(detail);
+            applied = true;
+        }
+    } else if (strcmp(action_value, "next_music") == 0) {
+        applied = ws_handle_music_step_action(
+            music_player_request_next, "playback_queue_failed", detail, &status, &code);
+    } else if (strcmp(action_value, "prev_music") == 0) {
+        applied = ws_handle_music_step_action(
+            music_player_request_prev, "playback_queue_failed", detail, &status, &code);
+    } else if (strcmp(action_value, "set_music_mode") == 0) {
+        const char *mode_str = ws_json_nonempty_string(payload, "mode");
+        if (!mode_str) mode_str = ws_json_nonempty_string(payload, "play_mode");
+        music_mode_t mode = MUSIC_MODE_SEQUENTIAL;
+        if (!ws_parse_music_mode(mode_str, &mode)) {
+            status = "failed";
+            code = "invalid_music_mode";
+        } else if (music_player_set_mode(mode) != ESP_OK) {
+            status = "failed";
+            code = "music_mode_save_failed";
+        } else {
+            ws_add_music_status_detail(detail);
+            applied = true;
+        }
+    } else if (strcmp(action_value, "ui_control") == 0) {
+        const char *target = ws_json_nonempty_string(payload, "target");
+        if (!target) target = ws_json_nonempty_string(payload, "panel");
+        if (!target) target = ws_json_nonempty_string(payload, "command");
+        ws_ui_command_t cmd = (ws_ui_command_t)0;
+        const char *canonical_target = NULL;
+        if (target) {
+            if (strcmp(target, "music") == 0 || strcmp(target, "now_playing") == 0 ||
+                strcmp(target, "music_player") == 0) {
+                cmd = WS_UI_OPEN_MUSIC;
+                canonical_target = "music";
+            } else if (strcmp(target, "file_transfer") == 0 || strcmp(target, "files") == 0 ||
+                       strcmp(target, "transfer") == 0 || strcmp(target, "file_server") == 0) {
+                cmd = WS_UI_OPEN_FILE_TRANSFER;
+                canonical_target = "file_transfer";
+            } else if (strcmp(target, "close") == 0 || strcmp(target, "idle") == 0 ||
+                       strcmp(target, "home") == 0) {
+                cmd = WS_UI_CLOSE_PANEL;
+                canonical_target = "close";
+            }
+        }
+        if (!canonical_target) {
+            status = "failed";
+            code = "invalid_ui_target";
+        } else if (!ws_invoke_ui_control_cb(cmd)) {
+            status = "failed";
+            code = "ui_control_unavailable";
+        } else {
+            cJSON_AddStringToObject(detail, "target", canonical_target);
+            cJSON_AddNumberToObject(detail, "command", (int)cmd);
+            applied = true;
+        }
+    } else {
+        status = "unsupported";
+        code = "action_not_supported_by_firmware";
+    }
+
+    ws_send_action_result(
+        action_id_value,
+        action_value,
+        status,
+        code,
+        detail,
+        applied ? state_version : 0);
+    cJSON_Delete(detail);
+}
 
 static void handle_server_message(const char *json_str, int len)
 {
@@ -2750,6 +3372,8 @@ static void handle_server_message(const char *json_str, int len)
             const cJSON *world_slot = cJSON_GetObjectItem(payload, "world_slot");
             const cJSON *outfit_mode = cJSON_GetObjectItem(payload, "outfit_mode");
             const cJSON *weather_temperature = cJSON_GetObjectItem(payload, "weather_temperature");
+            const cJSON *weather_low = cJSON_GetObjectItem(payload, "weather_low");
+            const cJSON *weather_high = cJSON_GetObjectItem(payload, "weather_high");
             const cJSON *weather_icon = cJSON_GetObjectItem(payload, "weather_icon");
             const cJSON *weather_city = cJSON_GetObjectItem(payload, "weather_city");
             const cJSON *quota = cJSON_GetObjectItem(payload, "quota");
@@ -2796,6 +3420,16 @@ static void handle_server_message(const char *json_str, int len)
                 g_state.temperature = (float)weather_temperature->valuedouble;
                 g_state.weather_valid = true;
             }
+            if (weather_low && cJSON_IsNumber(weather_low)) {
+                g_state.weather_low = (float)weather_low->valuedouble;
+            } else {
+                g_state.weather_low = -100.0f;
+            }
+            if (weather_high && cJSON_IsNumber(weather_high)) {
+                g_state.weather_high = (float)weather_high->valuedouble;
+            } else {
+                g_state.weather_high = -100.0f;
+            }
             if (weather_icon && cJSON_IsNumber(weather_icon)) {
                 g_state.weather_icon = weather_icon->valueint;
                 g_state.weather_valid = true;
@@ -2805,11 +3439,37 @@ static void handle_server_message(const char *json_str, int len)
                         sizeof(g_state.weather_city));
             }
             if (notes && cJSON_IsArray(notes)) {
-                for (int i = 0; i < 3; ++i) {
+                g_state.note_count = 0;
+                for (int i = 0; i < AURA_NOTE_COUNT; ++i) {
                     const cJSON *note = cJSON_GetArrayItem(notes, i);
                     if (note && cJSON_IsString(note)) {
                         strlcpy(g_state.info_notes[i], note->valuestring,
                                 sizeof(g_state.info_notes[i]));
+                        strlcpy(g_state.notes[g_state.note_count].text, note->valuestring,
+                                sizeof(g_state.notes[g_state.note_count].text));
+                        g_state.notes[g_state.note_count].time[0] = '\0';
+                        g_state.notes[g_state.note_count].done = false;
+                        g_state.note_count++;
+                    } else if (note && cJSON_IsObject(note)) {
+                        const cJSON *nt = cJSON_GetObjectItem(note, "text");
+                        const cJSON *tm = cJSON_GetObjectItem(note, "time");
+                        const cJSON *dn = cJSON_GetObjectItem(note, "done");
+                        if (nt && cJSON_IsString(nt)) {
+                            strlcpy(g_state.info_notes[i], nt->valuestring,
+                                    sizeof(g_state.info_notes[i]));
+                            strlcpy(g_state.notes[g_state.note_count].text, nt->valuestring,
+                                    sizeof(g_state.notes[g_state.note_count].text));
+                            if (tm && cJSON_IsString(tm)) {
+                                strlcpy(g_state.notes[g_state.note_count].time, tm->valuestring,
+                                        sizeof(g_state.notes[g_state.note_count].time));
+                            } else {
+                                g_state.notes[g_state.note_count].time[0] = '\0';
+                            }
+                            g_state.notes[g_state.note_count].done = dn && cJSON_IsTrue(dn);
+                            g_state.note_count++;
+                        } else {
+                            g_state.info_notes[i][0] = '\0';
+                        }
                     } else {
                         g_state.info_notes[i][0] = '\0';
                     }
@@ -2961,44 +3621,10 @@ static void handle_server_message(const char *json_str, int len)
         }
     }
 
-    /* ── action: 服务端下发的设备设置，执行后必须回 action_result，服务端凭回执回话 ── */
-    else if (strcmp(mtype, "action") == 0) {
-        const cJSON *id = cJSON_GetObjectItem(root, "action_id");
-        const cJSON *act = cJSON_GetObjectItem(root, "action");
-        const cJSON *args = cJSON_GetObjectItem(root, "payload");
-        if (cJSON_IsString(id) && strlen(id->valuestring) <= 160 && cJSON_IsString(act)) {
-            const char *status = "unsupported";
-            const char *code = "action_not_supported_by_firmware";
-            if (strcmp(act->valuestring, "set_sleep_timeout") == 0) {
-                const cJSON *minutes = args ? cJSON_GetObjectItem(args, "minutes") : NULL;
-                status = "failed";
-                code = "invalid_sleep_timeout";
-                if (cJSON_IsNumber(minutes) && minutes->valuedouble == minutes->valueint &&
-                    minutes->valueint >= 1 && minutes->valueint <= 120) {
-                    esp_err_t err = aura_ui_set_idle_minutes((uint32_t)minutes->valueint);
-                    status = err == ESP_OK ? "ok" : "failed";
-                    code = err == ESP_OK ? "sleep_timeout_set" : "sleep_timeout_save_failed";
-                    ESP_LOGI(TAG, "Idle board timeout: %u minutes, saved=%d",
-                             (unsigned)aura_ui_idle_minutes(), err == ESP_OK);
-                }
-            }
-            cJSON *reply = cJSON_CreateObject();
-            if (reply) {
-                cJSON_AddStringToObject(reply, "type", "action_result");
-                cJSON_AddStringToObject(reply, "action_id", id->valuestring);
-                cJSON_AddStringToObject(reply, "action", act->valuestring);
-                cJSON_AddStringToObject(reply, "status", status);
-                cJSON_AddStringToObject(reply, "code", code);
-                cJSON *detail = cJSON_AddObjectToObject(reply, "detail");
-                if (detail) cJSON_AddNumberToObject(detail, "minutes", aura_ui_idle_minutes());
-                char *wire = cJSON_PrintUnformatted(reply);
-                if (wire) {
-                    ws_client_send_text(wire);
-                    cJSON_free(wire);
-                }
-                cJSON_Delete(reply);
-            }
-        }
+    /* ── action / device_action: 服务端下发的设备控制与设置，执行后必须回 action_result ── */
+    else if (strcmp(mtype, "action") == 0 || strcmp(mtype, "device_action") == 0) {
+        ws_handle_device_action(root);
+        aura_ui_reset_idle_surface();
     }
 
     /* ── companion_action: 即时世界行为结果（甜品等） ── */

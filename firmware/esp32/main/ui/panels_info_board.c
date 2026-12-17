@@ -1,8 +1,10 @@
+/* Card-based information board used by the production idle surface. */
 #include "panels_info_board.h"
-
-#include "aura_config.h"
 #include "font.h"
-
+#include "aura_config.h"
+#include "esp_timer.h"
+#include <stdbool.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -10,206 +12,359 @@
 #define BOARD_WHITE 255
 #define BOARD_BLACK 0
 
-static int clamp_int(int value, int low, int high)
+static int ib_clamp(int value, int lo, int hi) { return value < lo ? lo : (value > hi ? hi : value); }
+
+static void ib_fill(uint8_t *buf, int bw, int bh, int x, int y, int w, int h, uint8_t color)
 {
-    return value < low ? low : (value > high ? high : value);
+    if (!buf || w <= 0 || h <= 0) return;
+    int x0 = ib_clamp(x, 0, bw), y0 = ib_clamp(y, 0, bh);
+    int x1 = ib_clamp(x + w, 0, bw), y1 = ib_clamp(y + h, 0, bh);
+    for (int py = y0; py < y1; ++py)
+        for (int px = x0; px < x1; ++px) buf[py * bw + px] = color;
 }
 
-static void fill_rect(uint8_t *buf, int bw, int bh, int x, int y,
-                      int w, int h, uint8_t color)
+static void ib_stroke(uint8_t *buf, int bw, int bh, int x, int y, int w, int h, uint8_t color)
 {
-    int x0 = clamp_int(x, 0, bw);
-    int y0 = clamp_int(y, 0, bh);
-    int x1 = clamp_int(x + w, 0, bw);
-    int y1 = clamp_int(y + h, 0, bh);
-    for (int py = y0; py < y1; ++py) {
-        memset(buf + py * bw + x0, color, (size_t)(x1 - x0));
+    if (w < 2 || h < 2) return;
+    ib_fill(buf, bw, bh, x, y, w, 1, color);
+    ib_fill(buf, bw, bh, x, y + h - 1, w, 1, color);
+    ib_fill(buf, bw, bh, x, y, 1, h, color);
+    ib_fill(buf, bw, bh, x + w - 1, y, 1, h, color);
+}
+
+static void ib_card(uint8_t *buf, int bw, int bh, int x, int y, int w, int h, uint8_t bg, uint8_t fg)
+{
+    ib_fill(buf, bw, bh, x, y, w, h, bg);
+    ib_stroke(buf, bw, bh, x, y, w, h, fg);
+    const int c = 6;
+    ib_fill(buf, bw, bh, x + 5, y + 5, c, 1, fg);
+    ib_fill(buf, bw, bh, x + 5, y + 5, 1, c, fg);
+    ib_fill(buf, bw, bh, x + w - 11, y + 5, c, 1, fg);
+    ib_fill(buf, bw, bh, x + w - 6, y + 5, 1, c, fg);
+    ib_fill(buf, bw, bh, x + 5, y + h - 6, c, 1, fg);
+    ib_fill(buf, bw, bh, x + 5, y + h - 11, 1, c, fg);
+    ib_fill(buf, bw, bh, x + w - 11, y + h - 6, c, 1, fg);
+    ib_fill(buf, bw, bh, x + w - 6, y + h - 11, 1, c, fg);
+}
+
+static void ib_dotted_hline(uint8_t *buf, int bw, int bh, int x, int y, int w, uint8_t color)
+{
+    for (int i = 0; i < w; ++i) if ((i % 5) < 3) ib_fill(buf, bw, bh, x + i, y, 1, 1, color);
+}
+
+static void ib_dotted_vline(uint8_t *buf, int bw, int bh, int x, int y, int h, uint8_t color)
+{
+    for (int i = 0; i < h; ++i) if ((i % 5) < 3) ib_fill(buf, bw, bh, x, y + i, 1, 1, color);
+}
+
+static void ib_large_scaled(uint8_t *buf, int bw, int bh, int x, int y, int scale, const char *text, uint8_t fg)
+{
+    if (!text || scale < 1) return;
+    while (*text) {
+        uint8_t glyph[8 * 12];
+        memset(glyph, fg == BOARD_WHITE ? BOARD_BLACK : BOARD_WHITE, sizeof(glyph));
+        font_draw_char_large(glyph, 8, 0, 0, *text, fg);
+        for (int gy = 0; gy < 12; ++gy) for (int gx = 0; gx < 8; ++gx) {
+            if (glyph[gy * 8 + gx] == fg)
+                ib_fill(buf, bw, bh, x + gx * scale, y + gy * scale, scale, scale, fg);
+        }
+        x += 9 * scale;
+        ++text;
     }
 }
 
-static void stroke_rect(uint8_t *buf, int bw, int bh, int x, int y,
-                        int w, int h, uint8_t color)
+/* Clean numeric face for the date/clock. The 5x7 glyphs stay aligned when
+ * enlarged, unlike the legacy 8x12 bitmap which makes diagonals look torn. */
+static int ib_clean_scaled_width(const char *text, int scale)
 {
-    fill_rect(buf, bw, bh, x, y, w, 1, color);
-    fill_rect(buf, bw, bh, x, y + h - 1, w, 1, color);
-    fill_rect(buf, bw, bh, x, y, 1, h, color);
-    fill_rect(buf, bw, bh, x + w - 1, y, 1, h, color);
+    if (!text || scale < 1) return 0;
+    int count = (int)strlen(text);
+    return count > 0 ? count * (6 * scale) - scale : 0;
 }
 
-static void centered_utf8(uint8_t *buf, int bw, int x, int w, int y,
-                          const char *text, uint8_t color)
+static void ib_clean_scaled(uint8_t *buf, int bw, int bh, int x, int y,
+                            int scale, const char *text, uint8_t fg)
 {
+    if (!buf || !text || scale < 1) return;
+    while (*text) {
+        uint8_t glyph[5 * 7];
+        memset(glyph, fg == BOARD_WHITE ? BOARD_BLACK : BOARD_WHITE, sizeof(glyph));
+        font_draw_char(glyph, 5, 0, 0, *text, fg);
+        for (int gy = 0; gy < 7; ++gy) {
+            for (int gx = 0; gx < 5; ++gx) {
+                if (glyph[gy * 5 + gx] == fg)
+                    ib_fill(buf, bw, bh, x + gx * scale, y + gy * scale,
+                            scale, scale, fg);
+            }
+        }
+        x += 6 * scale;
+        ++text;
+    }
+}
+
+static void ib_right_utf8(uint8_t *buf, int bw, int right, int y, const char *text, uint8_t color)
+{
+    if (!text || !text[0]) return;
+    font_draw_utf8(buf, bw, right - font_utf8_width(text), y, text, color);
+}
+
+static void ib_center_utf8(uint8_t *buf, int bw, int x, int w, int y, const char *text, uint8_t color)
+{
+    if (!text || !text[0]) return;
     font_draw_utf8(buf, bw, x + (w - font_utf8_width(text)) / 2, y, text, color);
 }
 
-static void note_text(char *dst, size_t dst_size, const char *src, int max_width)
+static const char *ib_zodiac_name(const aura_state_t *state)
 {
-    if (!dst || dst_size == 0) return;
-    dst[0] = '\0';
-    if (!src || !src[0]) return;
-
-    size_t used = 0;
-    const char *cursor = src;
-    while (*cursor && used + 1 < dst_size) {
-        size_t bytes = 1;
-        unsigned char lead = (unsigned char)*cursor;
-        if ((lead & 0xE0) == 0xC0) bytes = 2;
-        else if ((lead & 0xF0) == 0xE0) bytes = 3;
-        else if ((lead & 0xF8) == 0xF0) bytes = 4;
-        if (used + bytes >= dst_size) break;
-        memcpy(dst + used, cursor, bytes);
-        dst[used + bytes] = '\0';
-        if (font_utf8_width(dst) > max_width) {
-            dst[used] = '\0';
-            if (used + 3 < dst_size) {
-                memcpy(dst + used, "...", 4);
-            }
-            return;
-        }
-        used += bytes;
-        cursor += bytes;
-    }
+    if (!state || !state->zodiac_sun_sign[0]) return "";
+    if (state->ui_language == 1 && state->zodiac_name_en[0]) return state->zodiac_name_en;
+    if (state->ui_language == 2 && state->zodiac_name_ja[0]) return state->zodiac_name_ja;
+    if (state->zodiac_name_zh[0]) return state->zodiac_name_zh;
+    return state->zodiac_sun_sign;
 }
 
-/* Copy as many whole UTF-8 characters of src as fit in max_width.
- * Returns the number of source bytes consumed. */
-static size_t note_fit(char *dst, size_t dst_size, const char *src, int max_width)
+static int ib_weekday(const aura_state_t *state)
 {
-    if (!dst || dst_size == 0) return 0;
-    dst[0] = '\0';
-    if (!src) return 0;
-
-    size_t used = 0;
-    while (src[used] && used + 1 < dst_size) {
-        size_t bytes = 1;
-        unsigned char lead = (unsigned char)src[used];
-        if ((lead & 0xE0) == 0xC0) bytes = 2;
-        else if ((lead & 0xF0) == 0xE0) bytes = 3;
-        else if ((lead & 0xF8) == 0xF0) bytes = 4;
-        if (used + bytes >= dst_size) break;
-        memcpy(dst + used, src + used, bytes);
-        dst[used + bytes] = '\0';
-        if (font_utf8_width(dst) > max_width) {
-            dst[used] = '\0';
-            break;
-        }
-        used += bytes;
-    }
-    return used;
+    time_t now = time(NULL); struct tm local = {0}; int year = 2026;
+    if (now > 0 && localtime_r(&now, &local) && local.tm_year >= 100) year = local.tm_year + 1900;
+    int month = ib_clamp(state->month, 1, 12), day = ib_clamp(state->day, 1, 31);
+    if (month < 3) { month += 12; --year; }
+    /* Zeller's congruence returns 0=Saturday; UI arrays use 0=Sunday. */
+    return (year + year / 4 - year / 100 + year / 400 + (13 * (month + 1)) / 5 + day + 6) % 7;
 }
 
-/* A note cell holds two lines; the second one is cut with "..." if needed. */
-static void draw_note_cell(uint8_t *buf, int bw, int x, int w,
-                           const char *src, const char *empty, uint8_t color)
+static int ib_display_year(void)
 {
-    const int max_width = w - 10;
-    char line1[64];
-    char line2[64];
-    size_t consumed = note_fit(line1, sizeof(line1), src, max_width);
-    if (!line1[0]) {
-        centered_utf8(buf, bw, x, w, 253, empty, color);
-        return;
-    }
-    if (!src[consumed]) {
-        centered_utf8(buf, bw, x, w, 253, line1, color);
-        return;
-    }
-    note_text(line2, sizeof(line2), src + consumed, max_width);
-    centered_utf8(buf, bw, x, w, 242, line1, color);
-    centered_utf8(buf, bw, x, w, 263, line2, color);
+    time_t now = time(NULL); struct tm local = {0};
+    if (now > 0 && localtime_r(&now, &local) && local.tm_year >= 70)
+        return local.tm_year + 1900;
+    return 2026;
 }
 
-static int weekday_for_state(const aura_state_t *state)
+static void ib_date(uint8_t *buf, int bw, int bh, int x, int y, int month, int day, int lang, uint8_t color)
 {
-    time_t now = time(NULL);
-    struct tm local = {0};
-    if (now > 0 && localtime_r(&now, &local)) return local.tm_wday;
-    return 0;
-}
-
-static void draw_weather_icon(uint8_t *buf, int bw, int bh, int x, int y,
-                              int icon, uint8_t color)
-{
-    if (icon == 0) {
-        stroke_rect(buf, bw, bh, x + 8, y + 8, 18, 18, color);
-        fill_rect(buf, bw, bh, x + 16, y, 2, 6, color);
-        fill_rect(buf, bw, bh, x + 16, y + 28, 2, 6, color);
-        fill_rect(buf, bw, bh, x, y + 16, 6, 2, color);
-        fill_rect(buf, bw, bh, x + 28, y + 16, 6, 2, color);
-        return;
-    }
-    fill_rect(buf, bw, bh, x + 4, y + 16, 27, 10, color);
-    fill_rect(buf, bw, bh, x + 10, y + 10, 17, 13, color);
-    if (icon == 2) {
-        for (int i = 0; i < 3; ++i) fill_rect(buf, bw, bh, x + 8 + i * 9, y + 29, 2, 5, color);
-    } else if (icon == 3) {
-        for (int i = 0; i < 3; ++i) stroke_rect(buf, bw, bh, x + 7 + i * 9, y + 29, 4, 4, color);
-    }
-}
-
-void panels_draw_info_board(uint8_t *graybuf, int width, int height,
-                            const aura_state_t *state)
-{
-    if (!graybuf || !state || width < 300 || height <= STATUS_BAR_HEIGHT) return;
-
-    const uint8_t bg = state->world_sleeping ? BOARD_BLACK : BOARD_WHITE;
-    const uint8_t fg = state->world_sleeping ? BOARD_WHITE : BOARD_BLACK;
-    fill_rect(graybuf, width, height, 0, STATUS_BAR_HEIGHT,
-              width, height - STATUS_BAR_HEIGHT, bg);
-
-    stroke_rect(graybuf, width, height, 8, 27, 194, 195, fg);
-    stroke_rect(graybuf, width, height, 210, 27, 182, 93, fg);
-    stroke_rect(graybuf, width, height, 210, 128, 182, 94, fg);
-    stroke_rect(graybuf, width, height, 8, 230, 384, 63, fg);
-
-    char date[20];
-    snprintf(date, sizeof(date), "%02d.%02d", clamp_int(state->month, 1, 12),
-             clamp_int(state->day, 1, 31));
-    centered_utf8(graybuf, width, 8, 194, 47, date, fg);
-
-    char clock[8];
-    snprintf(clock, sizeof(clock), "%02d:%02d", clamp_int(state->hour, 0, 23),
-             clamp_int(state->minute, 0, 59));
-    int clock_x = 8 + (194 - font_string_width_large(clock)) / 2;
-    font_draw_string_large(graybuf, width, clock_x, 91, clock, fg);
-
-    static const char *const zh[] = {"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"};
-    static const char *const en[] = {"SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"};
-    static const char *const ja[] = {"日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"};
-    int weekday = clamp_int(weekday_for_state(state), 0, 6);
-    const char *weekday_text = state->ui_language == 1 ? en[weekday] :
-                               (state->ui_language == 2 ? ja[weekday] : zh[weekday]);
-    centered_utf8(graybuf, width, 8, 194, 145, weekday_text, fg);
-
-    char stats[64];
-    if (state->ui_language == 1) {
-        snprintf(stats, sizeof(stats), "MOOD %d  ENERGY %d", state->mood, state->energy);
-    } else if (state->ui_language == 2) {
-        snprintf(stats, sizeof(stats), "気分%d  体力%d", state->mood, state->energy);
+    month = ib_clamp(month, 1, 12); day = ib_clamp(day, 1, 31);
+    char date[12];
+    int year = ib_display_year();
+    if (lang == 1) {
+        static const char *const names[] = {"", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+        snprintf(date, sizeof(date), "%d %s %02d", year, names[month], day);
     } else {
-        snprintf(stats, sizeof(stats), "心情%d  体力%d", state->mood, state->energy);
+        snprintf(date, sizeof(date), "%d.%02d.%02d", year, month, day);
     }
-    centered_utf8(graybuf, width, 8, 194, 184, stats, fg);
+    int date_width = ib_clean_scaled_width(date, 2);
+    ib_clean_scaled(buf, bw, bh, x + (180 - date_width) / 2, y + 3, 2, date, color);
+}
 
-    font_draw_utf8(graybuf, width, 222, 39,
-                   state->weather_valid && state->weather_city[0] ? state->weather_city : "--", fg);
-    if (state->weather_valid) draw_weather_icon(graybuf, width, height, 226, 65, state->weather_icon, fg);
-    char temp[16];
-    snprintf(temp, sizeof(temp), state->weather_valid ? "%.0f*C" : "--*C", state->temperature);
-    font_draw_string_2x(graybuf, width, 282, 71, temp, fg);
+static void ib_weather_icon(uint8_t *buf, int bw, int bh, int x, int y, int icon, uint8_t color)
+{
+    icon = ib_clamp(icon, 0, 3);
+    if (icon == 0) {
+        /* Hollow disc keeps the sun recognisable at 1-bit resolution. The
+         * previous filled square plus four bars read as a cross on-device. */
+        for (int py = 8; py < 28; ++py) {
+            for (int px = 8; px < 28; ++px) {
+                int dx = px - 18;
+                int dy = py - 18;
+                int distance = dx * dx + dy * dy;
+                if (distance >= 52 && distance <= 92)
+                    ib_fill(buf, bw, bh, x + px, y + py, 1, 1, color);
+            }
+        }
+        ib_fill(buf, bw, bh, x + 17, y + 1, 2, 5, color);
+        ib_fill(buf, bw, bh, x + 17, y + 30, 2, 5, color);
+        ib_fill(buf, bw, bh, x + 1, y + 17, 5, 2, color);
+        ib_fill(buf, bw, bh, x + 30, y + 17, 5, 2, color);
+        ib_fill(buf, bw, bh, x + 5, y + 5, 3, 3, color);
+        ib_fill(buf, bw, bh, x + 28, y + 5, 3, 3, color);
+        ib_fill(buf, bw, bh, x + 5, y + 28, 3, 3, color);
+        ib_fill(buf, bw, bh, x + 28, y + 28, 3, 3, color);
+        return;
+    }
+    ib_fill(buf, bw, bh, x + 5, y + 20, 26, 9, color); ib_fill(buf, bw, bh, x + 10, y + 14, 17, 12, color); ib_fill(buf, bw, bh, x + 18, y + 10, 10, 15, color);
+    if (icon == 2) for (int i = 0; i < 3; ++i) { ib_fill(buf, bw, bh, x + 9 + i * 9, y + 30, 2, 5, color); ib_fill(buf, bw, bh, x + 11 + i * 9, y + 35, 2, 2, color); }
+    else if (icon == 3) { ib_fill(buf, bw, bh, x + 9, y + 31, 4, 4, color); ib_fill(buf, bw, bh, x + 18, y + 34, 4, 4, color); ib_fill(buf, bw, bh, x + 27, y + 31, 4, 4, color); }
+}
 
-    const char *quota_label = state->ui_language == 2 ? "利用枠" :
-                              (state->ui_language == 1 ? "QUOTA" : "额度");
-    centered_utf8(graybuf, width, 210, 182, 142, quota_label, fg);
-    const char *quota_value = state->quota_ready && state->quota_primary_text[0]
-        ? state->quota_primary_text : "--";
-    centered_utf8(graybuf, width, 210, 182, 180, quota_value, fg);
+static void ib_segment_bar(uint8_t *buf, int bw, int bh, int x, int y, int w, int h, int pct, uint8_t bg, uint8_t fg)
+{
+    const int count = 12, gap = 2, pad = 3;
+    int inner_w = w - pad * 2, seg_w = (inner_w - gap * (count - 1)) / count;
+    int filled = (count * ib_clamp(pct, 0, 100) + 99) / 100;
+    ib_stroke(buf, bw, bh, x, y, w, h, fg);
+    for (int i = 0; i < count; ++i) {
+        int sx = x + pad + i * (seg_w + gap);
+        ib_fill(buf, bw, bh, sx, y + pad, seg_w, h - pad * 2, i < filled ? fg : bg);
+    }
+}
 
-    const char *empty_note = state->ui_language == 2 ? "メモなし" :
-                             (state->ui_language == 1 ? "NO NOTE" : "无便签");
-    for (int i = 0; i < 3; ++i) {
+static void ib_checkbox(uint8_t *buf, int bw, int bh, int x, int y, bool checked, uint8_t color)
+{
+    ib_stroke(buf, bw, bh, x, y, 11, 11, color);
+    if (checked) ib_fill(buf, bw, bh, x + 2, y + 2, 7, 7, color);
+}
+
+static int ib_digits_before(const char *start, const char *end)
+{
+    const char *p = end;
+    while (p > start && p[-1] >= '0' && p[-1] <= '9') --p;
+    return p < end ? atoi(p) : -1;
+}
+
+/* Older gateway payloads put the window prefix in the display text, e.g.
+ * "5h 99%". The panel only needs the normalized value, not that transport
+ * label. */
+static int ib_quota_percent(const aura_state_t *state, bool primary)
+{
+    if (!state->quota_ready) return 0;
+    float limit = primary ? state->quota_primary_limit : state->quota_secondary_limit;
+    float remaining = primary ? state->quota_primary_remaining : state->quota_secondary_remaining;
+    int percent = primary ? state->quota_primary_percent : state->quota_secondary_percent;
+    const char *text = primary ? state->quota_primary_text : state->quota_secondary_text;
+
+    if (limit > 0.0f) {
+        percent = (int)((remaining * 100.0f / limit) + 0.5f);
+    } else if (text && text[0]) {
+        const char *pct = strchr(text, '%');
+        if (pct) {
+            int parsed = ib_digits_before(text, pct);
+            if (parsed >= 0) percent = parsed;
+        } else {
+            const char *slash = strchr(text, '/');
+            if (slash) {
+                int used = ib_digits_before(text, slash);
+                int right = ib_digits_before(slash + 1, text + strlen(text));
+                if (used >= 0 && right > 0) percent = (used * 100 + right / 2) / right;
+            }
+        }
+    }
+    return ib_clamp(percent, 0, 100);
+}
+
+static void ib_quota_value(const aura_state_t *state, bool primary, char *out, size_t out_size)
+{
+    if (!state->quota_ready) { snprintf(out, out_size, "--"); return; }
+    float limit = primary ? state->quota_primary_limit : state->quota_secondary_limit;
+    float remaining = primary ? state->quota_primary_remaining : state->quota_secondary_remaining;
+    int percent = ib_quota_percent(state, primary);
+    const char *text = primary ? state->quota_primary_text : state->quota_secondary_text;
+    if (limit > 0.0f) {
+        if (!primary || limit == 100.0f) snprintf(out, out_size, "%d%%", percent);
+        else snprintf(out, out_size, "%.0f/%.0f", remaining, limit);
+    } else if (!primary && percent > 0) snprintf(out, out_size, "%d%%", percent);
+    else if (text && text[0]) {
+        if (primary) {
+            const char *slash = strchr(text, '/');
+            if (slash) {
+                int left = ib_digits_before(text, slash);
+                int right = ib_digits_before(slash + 1, text + strlen(text));
+                if (left >= 0 && right >= 0) snprintf(out, out_size, "%d/%d", left, right);
+                else snprintf(out, out_size, "%s", text);
+            } else snprintf(out, out_size, "%s", text);
+        } else snprintf(out, out_size, "%d%%", percent);
+    }
+    else snprintf(out, out_size, "--");
+}
+
+void panels_draw_info_board(uint8_t *graybuf, int width, int height, const aura_state_t *state)
+{
+    if (!graybuf || !state || width < 300 || height < STATUS_BAR_HEIGHT) return;
+    const bool sleeping = state->world_sleeping;
+    const uint8_t bg = state->world_sleeping ? BOARD_BLACK : BOARD_WHITE;
+    const uint8_t fg = sleeping ? BOARD_WHITE : BOARD_BLACK;
+    const int lang = ib_clamp(state->ui_language, 0, 2);
+    (void)(esp_timer_get_time() / 1000);
+
+    /* Only the body is cleared; the original top status bar stays intact. */
+    ib_fill(graybuf, width, height, 0, STATUS_BAR_HEIGHT, width, height - STATUS_BAR_HEIGHT, bg);
+
+    ib_card(graybuf, width, height, 8, 23, 201, 208, bg, fg);
+    ib_card(graybuf, width, height, 218, 23, 174, 104, bg, fg);
+    ib_card(graybuf, width, height, 218, 130, 174, 49, bg, fg);
+    ib_card(graybuf, width, height, 218, 182, 174, 49, bg, fg);
+    ib_card(graybuf, width, height, 8, 234, 384, 63, bg, fg);
+
+    ib_date(graybuf, width, height, 18, 38, state->month, state->day, lang, fg);
+    char clock_text[8]; snprintf(clock_text, sizeof(clock_text), "%02d:%02d", ib_clamp(state->hour, 0, 23), ib_clamp(state->minute, 0, 59));
+    int clock_width = ib_clean_scaled_width(clock_text, 4);
+    ib_clean_scaled(graybuf, width, height, 18 + (180 - clock_width) / 2, 91, 4, clock_text, fg);
+    ib_dotted_hline(graybuf, width, height, 18, 150, 180, fg);
+
+    static const char *const week_zh[] = {"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"};
+    static const char *const week_en[] = {"SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"};
+    static const char *const week_ja[] = {"日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"};
+    int weekday = ib_weekday(state);
+    const char *weekday_text = lang == 1 ? week_en[weekday] :
+                               (lang == 2 ? week_ja[weekday] : week_zh[weekday]);
+    const char *zodiac_name = ib_zodiac_name(state);
+    char calendar_line[64];
+    if (zodiac_name[0]) {
+        snprintf(calendar_line, sizeof(calendar_line), "%s  %s%s",
+                 weekday_text, zodiac_name, state->birthday_today ? " *" : "");
+    } else {
+        strlcpy(calendar_line, weekday_text, sizeof(calendar_line));
+    }
+    ib_center_utf8(graybuf, width, 18, 180, 158, calendar_line, fg);
+    char status_top[64], status_bottom[64];
+    if (lang == 1) {
+        snprintf(status_top, sizeof(status_top), "MOOD %d   ENERGY %d",
+                 ib_clamp(state->mood, 0, 100), ib_clamp(state->energy, 0, 100));
+        snprintf(status_bottom, sizeof(status_bottom), "FULL %d   LV %d",
+                 ib_clamp(state->satiety, 0, 100), ib_clamp(state->affinity_level, 0, 99));
+    } else if (lang == 2) {
+        snprintf(status_top, sizeof(status_top), "気分%d   体力%d",
+                 ib_clamp(state->mood, 0, 100), ib_clamp(state->energy, 0, 100));
+        snprintf(status_bottom, sizeof(status_bottom), "満腹%d   LV%d",
+                 ib_clamp(state->satiety, 0, 100), ib_clamp(state->affinity_level, 0, 99));
+    } else {
+        snprintf(status_top, sizeof(status_top), "心情%d   体力%d",
+                 ib_clamp(state->mood, 0, 100), ib_clamp(state->energy, 0, 100));
+        snprintf(status_bottom, sizeof(status_bottom), "饱腹%d   好感Lv%d",
+                 ib_clamp(state->satiety, 0, 100), ib_clamp(state->affinity_level, 0, 99));
+    }
+    ib_center_utf8(graybuf, width, 18, 180, 184, status_top, fg);
+    ib_center_utf8(graybuf, width, 18, 180, 207, status_bottom, fg);
+
+    font_draw_utf8(graybuf, width, 230, 34, state->weather_valid && state->weather_city[0] ? state->weather_city : "--", fg);
+    ib_weather_icon(graybuf, width, height, 231, 54, state->weather_valid ? state->weather_icon : 0, fg);
+    char temperature[16];
+    if (state->weather_valid) snprintf(temperature, sizeof(temperature), "%.0f*", state->temperature);
+    else snprintf(temperature, sizeof(temperature), "--*");
+    ib_large_scaled(graybuf, width, height, 276, 51, 3, temperature, fg);
+    font_draw_string(graybuf, width, 357, 65, "C", fg);
+    {
+        char hi_lo[24];
+        if (state->weather_valid && state->weather_low > -90.0f && state->weather_high > -90.0f) {
+            snprintf(hi_lo, sizeof(hi_lo), "%.0f* - %.0f*", state->weather_low, state->weather_high);
+            font_draw_string_2x(graybuf, width, 278, 91, hi_lo, fg);
+            font_draw_string(graybuf, width, 358, 96, "C", fg);
+        }
+    }
+
+    const char *aura_label = "AURA 5H";
+    font_draw_string_2x(graybuf, width, 230, 138, aura_label, fg);
+    font_draw_string_2x(graybuf, width, 230, 190, "AGENT", fg);
+    char aura_value[32], agent_value[32]; ib_quota_value(state, true, aura_value, sizeof(aura_value)); ib_quota_value(state, false, agent_value, sizeof(agent_value));
+    ib_right_utf8(graybuf, width, 382, 139, aura_value, fg); ib_right_utf8(graybuf, width, 382, 191, agent_value, fg);
+    ib_segment_bar(graybuf, width, height, 231, 155, 148, 20, ib_quota_percent(state, true), bg, fg);
+    ib_segment_bar(graybuf, width, height, 231, 207, 148, 20, ib_quota_percent(state, false), bg, fg);
+
+    ib_dotted_vline(graybuf, width, height, 136, 241, 49, fg); ib_dotted_vline(graybuf, width, height, 264, 241, 49, fg);
+    int count = ib_clamp(state->note_count, 0, AURA_NOTE_COUNT);
+    for (int i = 0; i < AURA_NOTE_COUNT; ++i) {
         int cell_x = 8 + i * 128;
-        if (i > 0) fill_rect(graybuf, width, height, cell_x, 238, 1, 47, fg);
-        draw_note_cell(graybuf, width, cell_x, 128, state->info_notes[i], empty_note, fg);
+        if (i < count) {
+            ib_checkbox(graybuf, width, height, cell_x + 13, 249, state->notes[i].done, fg);
+            font_draw_string_2x(graybuf, width, cell_x + 39, 250, state->notes[i].time[0] ? state->notes[i].time : "--:--", fg);
+            font_draw_utf8(graybuf, width, cell_x + 13, 273, state->notes[i].text[0] ? state->notes[i].text : "--", fg);
+        } else if (state->info_notes[i][0]) {
+            ib_checkbox(graybuf, width, height, cell_x + 13, 249, false, fg);
+            font_draw_string_2x(graybuf, width, cell_x + 39, 250, "--:--", fg);
+            font_draw_utf8(graybuf, width, cell_x + 13, 273, state->info_notes[i], fg);
+        } else {
+            ib_checkbox(graybuf, width, height, cell_x + 13, 249, false, fg);
+            font_draw_string_2x(graybuf, width, cell_x + 39, 250, "--:--", fg);
+            font_draw_utf8(graybuf, width, cell_x + 13, 273, lang == 1 ? "No notes" : (lang == 2 ? "メモなし" : "暂无便签"), fg);
+        }
     }
 }

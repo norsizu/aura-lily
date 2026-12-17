@@ -21,5 +21,8 @@ void aura_ui_reset_idle_surface(void);
 void aura_ui_load_idle_minutes(void);
 uint32_t aura_ui_idle_minutes(void);
 esp_err_t aura_ui_set_idle_minutes(uint32_t minutes);
+void aura_ui_sleep_timeout_init(void);
+bool aura_ui_set_sleep_timeout_minutes(int minutes);
+int aura_ui_get_sleep_timeout_minutes(void);
 bool aura_ui_display_tick(bool hold_dialogue, int page_ticks, aura_state_t *snapshot);
 bool aura_ui_copy_and_clear_dirty(aura_state_t *snapshot);

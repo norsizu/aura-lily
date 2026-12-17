@@ -33,6 +33,16 @@ const char *ws_client_device_id(void);
 const char *ws_client_boot_id(void);
 void      ws_client_set_language(const char *language);
 
+/* ── 远程界面与设置控制 hook（在 main.c 实现） ──────── */
+bool      aura_ui_set_language_from_server(const char *language);
+bool      aura_ui_set_output_volume_from_server(int volume);
+int       aura_ui_output_volume_from_server(void);
+
+typedef enum { WS_UI_OPEN_MUSIC = 1, WS_UI_OPEN_FILE_TRANSFER, WS_UI_CLOSE_PANEL } ws_ui_command_t;
+typedef void (*ws_ui_control_cb_t)(ws_ui_command_t cmd);
+void ws_client_set_ui_control_cb(ws_ui_control_cb_t cb);
+void ws_client_set_uplink_busy_fn(bool (*fn)(void));
+
 /* ── 通用文本发送 ─────────────────────────── */
 esp_err_t ws_client_send_text(const char *text);
 

@@ -31,8 +31,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Aura X-Ray</title>
 <style>
-  /* 暖黑底、一种墨色；情绪色是屏上唯一的彩色，落在她的情绪和她所在的地方。
-     她说的话用宋体，像书里的对白。 */
+  /* Obsidian Cinema Dark 默认语义色；浅色主题采用纸墨+黛绿可读高对比色板。
+     影院全屏（fullscreen / data-cinema）强制切回暖黑 #0f0e0d。 */
   :root {
     --ground: #0f0e0d;
     --surface: #181715;
@@ -43,7 +43,101 @@ _TEMPLATE = r"""<!DOCTYPE html>
     --faint: #8c8984;
     --negative: #ef6a5f;
     --emo: #8fb8c8;
+    --face-ring-bg: #2b2926;
+    --room-fill: #1e1c1a;
+    --room-was: #252320;
+    --room-deco: #141311;
+    --wall: #d8d3c8;
+    --m-block: #1c1a18;
+    --m-bldg: #262421;
+    --m-road: #2b2926;
+    --m-roadc: #3d3a36;
+    --m-zebra: #45423d;
+    --m-shop: #6a6660;
+    --m-lot: #3d3a36;
+    --m-homeb: #2e2b28;
+    --m-park: color-mix(in srgb, #7fae7a 14%, var(--surface));
+    --m-tree: color-mix(in srgb, #7fae7a 30%, var(--surface));
+    --m-tree-stroke: color-mix(in srgb, #7fae7a 45%, var(--surface));
+    --m-water: color-mix(in srgb, #5b8fb0 26%, var(--ground));
+    --m-water-stroke: color-mix(in srgb, #8fc0dd 40%, transparent);
+    --m-wave: color-mix(in srgb, #8fc0dd 60%, transparent);
+    --m-walk: color-mix(in srgb, #a7c99a 70%, transparent);
+    --slip-bg: #f1f1ef;
+    --slip-border: transparent;
+    --slip-fg: #0f0e0d;
+    --slip-meta: #5a5752;
     --serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif;
+  }
+  :root[data-theme="light"] {
+    --ground: #ffffff;
+    --surface: #eff3f1;
+    --raised: #e2e8e5;
+    --line: #dce3e0;
+    --ink: #171d1b;
+    --muted: #4b5854;
+    --faint: #677570;
+    --negative: #c94035;
+    --emo: #2c6e63;
+    --face-ring-bg: #eef2f0;
+    --room-fill: #f3f6f4;
+    --room-was: #e7eeeb;
+    --room-deco: #f7faf8;
+    --wall: #2c3834;
+    --m-block: #ecf1ee;
+    --m-bldg: #dde5e1;
+    --m-road: #dde3e0;
+    --m-roadc: #b4bfbb;
+    --m-zebra: #9ba7a2;
+    --m-shop: #778580;
+    --m-lot: #b4bfbb;
+    --m-homeb: #e2eae6;
+    --m-park: #dff0dd;
+    --m-tree: #78ae74;
+    --m-tree-stroke: #568c53;
+    --m-water: #d4e8f3;
+    --m-water-stroke: #8cc0dc;
+    --m-wave: #4c8fb5;
+    --m-walk: #5a9455;
+    --slip-bg: #f3f6f4;
+    --slip-border: #dce3e0;
+    --slip-fg: #171d1b;
+    --slip-meta: #5a6863;
+  }
+  :root:fullscreen,
+  :root[data-cinema="true"] {
+    --ground: #0f0e0d;
+    --surface: #181715;
+    --raised: #22201e;
+    --line: #2f2c29;
+    --ink: #f1f1ef;
+    --muted: #b3b0aa;
+    --faint: #8c8984;
+    --negative: #ef6a5f;
+    --face-ring-bg: #2b2926;
+    --room-fill: #1e1c1a;
+    --room-was: #252320;
+    --room-deco: #141311;
+    --wall: #d8d3c8;
+    --m-block: #1c1a18;
+    --m-bldg: #262421;
+    --m-road: #2b2926;
+    --m-roadc: #3d3a36;
+    --m-zebra: #45423d;
+    --m-shop: #6a6660;
+    --m-lot: #3d3a36;
+    --m-homeb: #2e2b28;
+    --m-park: color-mix(in srgb, #7fae7a 14%, #181715);
+    --m-tree: color-mix(in srgb, #7fae7a 30%, #181715);
+    --m-tree-stroke: color-mix(in srgb, #7fae7a 45%, #181715);
+    --m-water: color-mix(in srgb, #5b8fb0 26%, #0f0e0d);
+    --m-water-stroke: color-mix(in srgb, #8fc0dd 40%, transparent);
+    --m-wave: color-mix(in srgb, #8fc0dd 60%, transparent);
+    --m-walk: color-mix(in srgb, #a7c99a 70%, transparent);
+    --slip-bg: #f1f1ef;
+    --slip-border: transparent;
+    --slip-fg: #0f0e0d;
+    --slip-meta: #5a5752;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { width: 100%; height: 100%; background: var(--ground); overflow: hidden; cursor: default; }
@@ -83,11 +177,16 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .back-pill { display: none; height: 40px; line-height: 40px; padding: 0 20px; border-radius: 20px; font-size: 18px; font-weight: 500;
     background: var(--emo); color: var(--ground); cursor: pointer; }
   .viewing .back-pill { display: block; }
+  .ctrl-btn { height: 38px; line-height: 36px; padding: 0 16px; border-radius: 19px; font-size: 16px; font-weight: 500; font-family: inherit;
+    border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; transition: background 0.2s, border-color 0.2s; }
+  .ctrl-btn:hover { background: var(--raised); }
+  .ctrl-btn.primary { border-color: var(--emo); color: var(--emo); }
+  :root:fullscreen #themeBtn, :root[data-cinema="true"] #themeBtn { display: none; }
 
   /* ── 左栏：那台墨水屏 ── */
   #colA { grid-column: 1; grid-row: 2; display: flex; flex-direction: column; min-height: 0; padding-right: 40px; }
   .face-holder { position: relative; width: 340px; height: 340px; }
-  .face { position: absolute; inset: 0; border-radius: 50%; background: #2b2926; padding: 14px; animation: breathe 5s ease-in-out infinite; }
+  .face { position: absolute; inset: 0; border-radius: 50%; background: var(--face-ring-bg); padding: 14px; animation: breathe 5s ease-in-out infinite; }
   /* 呼吸灯：一圈心情色的光慢慢亮起又暗下去，外面再荡开两道涟漪 */
   @keyframes breathe {
     0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--emo) 40%, transparent), 0 0 16px color-mix(in srgb, var(--emo) 14%, transparent); transform: none; }
@@ -127,13 +226,13 @@ _TEMPLATE = r"""<!DOCTYPE html>
   #mind > * { transition: opacity 0.4s; }
   .hint { position: absolute; right: 40px; top: 2px; font-size: 15px; color: var(--faint); }
   #mind h2 small { color: var(--emo); }
-  .chain { position: relative; margin-top: 20px; padding-left: 50px; }
-  .chain .track { position: absolute; left: 11px; top: 20px; bottom: 28px; width: 2px; background: var(--raised); }
-  .chain .fill { position: absolute; left: 11px; top: 20px; width: 2px; height: 0; background: var(--emo); transition: height 0.7s ease; }
-  .chain .spark { position: absolute; left: 6px; top: 16px; width: 12px; height: 12px; border-radius: 50%; background: var(--ink);
+  .chain { position: relative; margin-top: 20px; padding-left: 48px; }
+  .chain .track { position: absolute; left: 19px; top: 20px; bottom: 28px; width: 2px; background: var(--raised); }
+  .chain .fill { position: absolute; left: 19px; top: 20px; width: 2px; height: 0; background: var(--emo); transition: height 0.7s ease; }
+  .chain .spark { position: absolute; left: 14px; top: 16px; width: 12px; height: 12px; border-radius: 50%; background: var(--ink);
     opacity: 0; transition: top 0.7s ease, opacity 0.3s; }
   .node { position: relative; min-height: 78px; padding: 4px 0 10px; opacity: 0.3; transition: opacity 0.5s; }
-  .node::before { content: ""; position: absolute; left: -46px; top: 12px; width: 16px; height: 16px; border-radius: 50%;
+  .node::before { content: ""; position: absolute; left: -36px; top: 12px; width: 16px; height: 16px; border-radius: 50%;
     background: var(--ground); border: 2px solid var(--raised); transition: background 0.5s, border-color 0.5s; }
   .node.lit { opacity: 1; }
   .node.lit::before { border-color: var(--emo); }
@@ -159,8 +258,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
     opacity: 0; transform: translateY(8px); transition: opacity 0.6s, transform 0.6s; }
   .landed.show { opacity: 1; transform: none; }
   .landed b { color: var(--ink); font-weight: 500; margin-left: 6px; }
-  .said { margin-top: auto; font-family: var(--serif); font-size: 23px; line-height: 1.55; color: var(--ink); min-height: 72px; }
-  .said:not(:empty) { padding: 14px 20px; border-radius: 16px; background: var(--surface); }
+  .said { margin-top: auto; margin-bottom: 10px; font-family: var(--serif); font-size: 23px; line-height: 1.55; color: var(--ink); min-height: 72px; }
+  .said:not(:empty) { padding: 14px 20px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); }
   /* 只露两行；说得长就像提词器一样一行行往上走，走完停一下再回到开头 */
   .said .win { height: 3.1em; overflow: hidden; }
   .said em { font-family: "PingFang SC", "Hiragino Sans GB", sans-serif; font-style: normal; font-size: 16px; color: var(--faint); margin-right: 12px; }
@@ -173,48 +272,48 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .home .layer { transition: opacity 0.8s; }
   .home .layer.off { opacity: 0; pointer-events: none; }
   /* 户型图：照房产户型图的画法，实心墙、窗是墙里的细线、门画开门弧线 */
-  .home .room path { fill: #1e1c1a; transition: fill 0.8s; }
-  .home .room.was path { fill: #252320; }
+  .home .room path { fill: var(--room-fill); transition: fill 0.8s; }
+  .home .room.was path { fill: var(--room-was); }
   .home .room.here path { fill: color-mix(in srgb, var(--emo) 24%, var(--surface)); }
-  .home .room.deco path { fill: color-mix(in srgb, var(--surface) 70%, var(--ground)); }
-  .home .room.floor path { fill: #1e1c1a; }
+  .home .room.deco path { fill: var(--room-deco); }
+  .home .room.floor path { fill: var(--room-fill); }
   .home .floor .rl { font-size: 15px; fill: var(--faint); font-weight: 400; }
-  .home .wall { fill: none; stroke: #d8d3c8; stroke-linecap: square; }
+  .home .wall { fill: none; stroke: var(--wall); stroke-linecap: square; }
   .home .wall.o { stroke-width: 8; }
   .home .wall.i { stroke-width: 4; }
-  .home .win { stroke: #d8d3c8; stroke-width: 1; }
+  .home .win { stroke: var(--wall); stroke-width: 1; }
   .home .win-bg { stroke: var(--ground); stroke-width: 8; }
   .home .door { fill: none; stroke: var(--faint); stroke-width: 1.2; }
-  .home .rail { fill: none; stroke: #d8d3c8; stroke-width: 1.2; }
+  .home .rail { fill: none; stroke: var(--wall); stroke-width: 1.2; }
   .home .rl { font-size: 18px; fill: var(--muted); font-weight: 500; }
   .home .here .rl { fill: var(--ink); font-weight: 600; }
   .home .deco .rl { font-size: 14px; fill: var(--faint); font-weight: 400; }
   .home .rt { font-size: 13px; fill: var(--faint); }
   .home .ra { font-size: 14px; fill: var(--ink); }
   .home .tag { font-size: 12px; fill: var(--faint); }
-  .home .tag.river { fill: #8fc0dd; }
+  .home .tag.river { fill: var(--m-wave); }
   /* 外面：一张虚拟的街区地图，只标她此刻在的地方 */
-  .home .m-block { fill: #1c1a18; }
-  .home .m-bldg { fill: #262421; }
-  .home .m-park { fill: color-mix(in srgb, #7fae7a 14%, var(--surface)); }
-  .home .m-tree { fill: color-mix(in srgb, #7fae7a 30%, var(--surface)); stroke: color-mix(in srgb, #7fae7a 45%, var(--surface)); stroke-width: 1; }
-  .home .m-water { fill: color-mix(in srgb, #5b8fb0 26%, var(--ground)); stroke: color-mix(in srgb, #8fc0dd 40%, transparent); stroke-width: 1; }
-  .home .m-path { fill: none; stroke: color-mix(in srgb, #d8d3c8 16%, var(--surface)); stroke-width: 7; stroke-linecap: round; }
-  .home .m-road { stroke: #2b2926; stroke-width: 12; fill: none; }
-  .home .m-roadc { stroke: #3d3a36; stroke-width: 1; stroke-dasharray: 5 7; fill: none; }
-  .home .m-zebra { fill: none; stroke: #45423d; stroke-width: 5; }
-  .home .m-wall { fill: none; stroke: #d8d3c8; stroke-width: 5; stroke-linecap: square; }
-  .home .m-shop { fill: none; stroke: #6a6660; stroke-width: 2; }
+  .home .m-block { fill: var(--m-block); }
+  .home .m-bldg { fill: var(--m-bldg); }
+  .home .m-park { fill: var(--m-park); }
+  .home .m-tree { fill: var(--m-tree); stroke: var(--m-tree-stroke); stroke-width: 1; }
+  .home .m-water { fill: var(--m-water); stroke: var(--m-water-stroke); stroke-width: 1; }
+  .home .m-path { fill: none; stroke: color-mix(in srgb, var(--wall) 16%, var(--surface)); stroke-width: 7; stroke-linecap: round; }
+  .home .m-road { stroke: var(--m-road); stroke-width: 12; fill: none; }
+  .home .m-roadc { stroke: var(--m-roadc); stroke-width: 1; stroke-dasharray: 5 7; fill: none; }
+  .home .m-zebra { fill: none; stroke: var(--m-zebra); stroke-width: 5; }
+  .home .m-wall { fill: none; stroke: var(--wall); stroke-width: 5; stroke-linecap: square; }
+  .home .m-shop { fill: none; stroke: var(--m-shop); stroke-width: 2; }
   .home .m-shelf { fill: none; stroke: var(--faint); stroke-width: 3; stroke-linecap: round; }
   .home .m-table { fill: none; stroke: var(--faint); stroke-width: 1.4; }
   .home .m-void { fill: var(--ground); stroke: var(--faint); stroke-width: 1.2; stroke-dasharray: 4 4; }
-  .home .m-lot { fill: none; stroke: #3d3a36; stroke-width: 1.2; }
-  .home .m-homeb { fill: #2e2b28; stroke: var(--muted); stroke-width: 1; }
-  .home .m-river { fill: color-mix(in srgb, #5b8fb0 26%, var(--ground)); }
-  .home .m-wave { fill: none; stroke: color-mix(in srgb, #8fc0dd 60%, transparent); stroke-width: 1.4; stroke-linecap: round; stroke-dasharray: 10 16; animation: flow 6s linear infinite; }
+  .home .m-lot { fill: none; stroke: var(--m-lot); stroke-width: 1.2; }
+  .home .m-homeb { fill: var(--m-homeb); stroke: var(--muted); stroke-width: 1; }
+  .home .m-river { fill: var(--m-water); }
+  .home .m-wave { fill: none; stroke: var(--m-wave); stroke-width: 1.4; stroke-linecap: round; stroke-dasharray: 10 16; animation: flow 6s linear infinite; }
   .home .m-wave.w2 { animation-duration: 8s; }
   @keyframes flow { to { stroke-dashoffset: 52; } }
-  .home .m-walk { fill: none; stroke: color-mix(in srgb, #a7c99a 70%, transparent); stroke-width: 2.2; stroke-dasharray: 1 6; stroke-linecap: round; }
+  .home .m-walk { fill: none; stroke: var(--m-walk); stroke-width: 2.2; stroke-dasharray: 1 6; stroke-linecap: round; }
   .home .m-spot { fill: color-mix(in srgb, var(--emo) 20%, var(--surface)); transition: fill 1.2s; }
   .home .m-homet { font-size: 13px; fill: var(--muted); }
   .home .m-pill rect { fill: var(--ink); }
@@ -283,10 +382,10 @@ _TEMPLATE = r"""<!DOCTYPE html>
   /* 便签：亮底深字的小纸条，屏上一眼能看到；待响提醒带情绪色边和倒计时。 */
   #today .notes { display: flex; gap: 12px; align-items: center; min-width: 0; }
   #today .notes .slip { display: flex; align-items: baseline; gap: 10px; max-width: 420px; padding: 7px 14px; border-radius: 6px;
-    background: var(--ink); color: var(--ground); font-size: 19px; font-weight: 500; line-height: 26px; white-space: nowrap; overflow: hidden;
+    background: var(--slip-bg); color: var(--slip-fg); border: 1px solid var(--slip-border); font-size: 19px; font-weight: 500; line-height: 26px; white-space: nowrap; overflow: hidden;
     }
-  #today .notes .slip i { font-style: normal; font-size: 14px; font-weight: 600; color: #5a5752; }
-  #today .notes .slip span { font-size: 15px; font-weight: 400; color: #5a5752; }
+  #today .notes .slip i { font-style: normal; font-size: 14px; font-weight: 600; color: var(--slip-meta); }
+  #today .notes .slip span { font-size: 15px; font-weight: 400; color: var(--slip-meta); }
   #today .notes .slip.rem { background: var(--raised); color: var(--ink); box-shadow: inset 0 0 0 2px var(--emo); }
   #today .notes .slip.rem i, #today .notes .slip.rem span { color: var(--emo); }
   #today .notes .slip.new { animation: slipin 0.6s ease-out; }
@@ -353,6 +452,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
     <div class="back-pill" id="backPill">回到实时</div>
     <div class="weather" id="weather"></div>
     <div class="sync" id="sync"><span class="dot" id="syncDot"></span><span id="syncText">连接中…</span></div>
+    <button type="button" class="ctrl-btn" id="themeBtn">浅色</button>
+    <button type="button" class="ctrl-btn primary" id="cinemaBtn">影院全屏</button>
     <div class="clock" id="clock">--:--</div>
   </header>
 
@@ -419,6 +520,23 @@ _TEMPLATE = r"""<!DOCTYPE html>
     neutral: "#8fb8c8", happy: "#ffc857", excited: "#ff8a5c", shy: "#ff9ecf",
     sad: "#6aa6ff", worried: "#d9bf7f", pouty: "#ff6b6b", surprised: "#5fe3d0"
   };
+  var LIGHT_COLORS = {
+    neutral: "#2c6e63", happy: "#b56b00", excited: "#c2491d", shy: "#b53874",
+    sad: "#2a62b8", worried: "#8c6618", pouty: "#c43333", surprised: "#157a6e"
+  };
+  var THEME_KEY = "aura_trace_theme";
+  var lastFaceKey = "neutral";
+  function isCinemaActive() {
+    var r = document.documentElement;
+    return !!(document.fullscreenElement || r.getAttribute("data-cinema") === "true");
+  }
+  function isLightMode() {
+    return !isCinemaActive() && document.documentElement.getAttribute("data-theme") === "light";
+  }
+  function emoColor(k) {
+    var map = isLightMode() ? LIGHT_COLORS : COLORS;
+    return map[k] || map.neutral;
+  }
   var SOURCES = {
     world_clock: "日常", weather: "天气", hunger_drive: "饥饿",
     drive_blend: "状态", dialogue: "对话", interaction: "互动",
@@ -640,7 +758,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ── 主角 ──
   function setFace(data, emotion, animate) {
     var key = faceKey(emotion);
-    document.documentElement.style.setProperty("--emo", COLORS[key]);
+    lastFaceKey = key;
+    document.documentElement.style.setProperty("--emo", emoColor(key));
     if ($("faceImg").getAttribute("data-k") !== key) { $("faceImg").src = FACES[key]; $("faceImg").setAttribute("data-k", key); }
     $("emoLabel").textContent = labelOf(data, key);
     if (animate) {
@@ -1134,9 +1253,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
       if (r.source === "emotion") {
         var k = keyOfLabel(data, String(r.title || "").replace(/^情绪：/, "")) || "neutral";
         var ey = moodY(valuesAt(data, r.created_at).mood);
-        html += '<circle class="emo-dot" cx="' + x + '" cy="' + ey + '" r="8" fill="' + COLORS[k] + '"/>';
+        html += '<circle class="emo-dot" cx="' + x + '" cy="' + ey + '" r="8" fill="' + emoColor(k) + '"/>';
         if (x - emoLabelX > 40) {
-          html += '<text class="emo-l" x="' + x + '" y="' + (ey + 28) + '" text-anchor="middle" fill="' + COLORS[k] + '">' + esc(labelOf(data, k)) + "</text>";
+          html += '<text class="emo-l" x="' + x + '" y="' + (ey + 28) + '" text-anchor="middle" fill="' + emoColor(k) + '">' + esc(labelOf(data, k)) + "</text>";
           emoLabelX = x;
         }
       }
@@ -1597,14 +1716,77 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if (viewAt !== null && Date.now() - viewTouched > VIEW_IDLE_MS) setView(null);
   }
 
+  function syncThemeControls() {
+    var light = isLightMode();
+    document.documentElement.style.setProperty("--emo", emoColor(lastFaceKey));
+    if ($("themeBtn")) $("themeBtn").textContent = document.documentElement.getAttribute("data-theme") === "light" ? "暗黑" : "浅色";
+    if ($("cinemaBtn")) $("cinemaBtn").textContent = isCinemaActive() ? "退出全屏" : "影院全屏";
+    if (latest && model) renderRiver(latest, viewAt === null ? nowS() : viewAt);
+    return light;
+  }
+  function setTheme(theme, persist) {
+    var next = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    if (persist) {
+      try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+    }
+    syncThemeControls();
+  }
+  function initTheme() {
+    var q = new URLSearchParams(window.location.search).get("theme");
+    if (q === "light" || q === "dark") { setTheme(q, false); return; }
+    var saved = null;
+    try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
+    if (saved === "light" || saved === "dark") { setTheme(saved, false); return; }
+    var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    setTheme(prefersLight ? "light" : "dark", false);
+  }
+  function toggleCinema() {
+    var root = document.documentElement;
+    if (isCinemaActive()) {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(function () {});
+      }
+      root.removeAttribute("data-cinema");
+      syncThemeControls();
+      return;
+    }
+    if (root.requestFullscreen) {
+      root.requestFullscreen().then(function () {
+        syncThemeControls();
+      }).catch(function () {
+        root.setAttribute("data-cinema", "true");
+        syncThemeControls();
+      });
+    } else {
+      root.setAttribute("data-cinema", "true");
+      syncThemeControls();
+    }
+  }
   function replay() { if (latest && viewAt === null) renderChain(latest, true); }
   document.addEventListener("keydown", function (e) {
     if (e.code === "Space") { e.preventDefault(); replay(); }
-    if (e.code === "Escape") setView(null);
+    if (e.code === "Escape") {
+      if (document.documentElement.getAttribute("data-cinema") === "true") {
+        document.documentElement.removeAttribute("data-cinema");
+        syncThemeControls();
+      }
+      setView(null);
+    }
   });
+  document.addEventListener("fullscreenchange", function () {
+    if (!document.fullscreenElement) document.documentElement.removeAttribute("data-cinema");
+    syncThemeControls();
+  });
+  $("themeBtn").addEventListener("click", function () {
+    var cur = document.documentElement.getAttribute("data-theme");
+    setTheme(cur === "light" ? "dark" : "light", true);
+  });
+  $("cinemaBtn").addEventListener("click", toggleCinema);
   $("mind").addEventListener("click", function () { if (viewAt !== null) setView(null); else replay(); });
   $("backPill").addEventListener("click", function () { setView(null); });
   window.addEventListener("resize", function () { fit(); syncScrub(); });
+  initTheme();
   fit();
   wireTimeline();
   wireRiver();

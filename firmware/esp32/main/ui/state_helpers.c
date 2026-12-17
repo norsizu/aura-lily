@@ -17,12 +17,17 @@ static volatile uint32_t s_info_board_idle_min = INFO_BOARD_IDLE_DEFAULT_MIN;
  * 直接搭在 aura_ui_display_tick 已有的空闲计时上）。 */
 #define EMOTION_IDLE_CALM_MS (10LL * 60LL * 1000LL)
 
+static void interrupt_idle_surface_locked(int64_t now_ms);
+
 void aura_ui_load_idle_minutes(void)
 {
     nvs_handle_t nvs = 0;
     uint16_t minutes = 0;
     if (nvs_open("companion", NVS_READONLY, &nvs) != ESP_OK) return;
     if (nvs_get_u16(nvs, "idle_min", &minutes) == ESP_OK &&
+        minutes >= INFO_BOARD_IDLE_MIN_MIN && minutes <= INFO_BOARD_IDLE_MAX_MIN) {
+        s_info_board_idle_min = minutes;
+    } else if (nvs_get_u16(nvs, "sleep_min", &minutes) == ESP_OK &&
         minutes >= INFO_BOARD_IDLE_MIN_MIN && minutes <= INFO_BOARD_IDLE_MAX_MIN) {
         s_info_board_idle_min = minutes;
     }
@@ -45,8 +50,33 @@ esp_err_t aura_ui_set_idle_minutes(uint32_t minutes)
     err = nvs_set_u16(nvs, "idle_min", (uint16_t)minutes);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
-    if (err == ESP_OK) s_info_board_idle_min = minutes;
+    if (err == ESP_OK) {
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        portENTER_CRITICAL(&s_ui_state_mux);
+        s_info_board_idle_min = minutes;
+        interrupt_idle_surface_locked(now_ms);
+        g_state.dirty = true;
+        portEXIT_CRITICAL(&s_ui_state_mux);
+    }
     return err;
+}
+
+void aura_ui_sleep_timeout_init(void)
+{
+    aura_ui_load_idle_minutes();
+}
+
+bool aura_ui_set_sleep_timeout_minutes(int minutes)
+{
+    if (minutes < INFO_BOARD_IDLE_MIN_MIN || minutes > INFO_BOARD_IDLE_MAX_MIN) {
+        return false;
+    }
+    return aura_ui_set_idle_minutes((uint32_t)minutes) == ESP_OK;
+}
+
+int aura_ui_get_sleep_timeout_minutes(void)
+{
+    return (int)aura_ui_idle_minutes();
 }
 
 static void copy_text(char *dst, size_t dst_size, const char *src)

@@ -12,11 +12,21 @@ typedef enum {
     AURA_UI_SPEAKING,
 } aura_ui_mode_t;
 
+#define AURA_NOTE_COUNT 3
+#define AURA_NOTE_TIME_MAX 6
+#define AURA_NOTE_TEXT_MAX 96
+
+typedef struct {
+    char time[AURA_NOTE_TIME_MAX];
+    char text[AURA_NOTE_TEXT_MAX];
+    bool done;
+} aura_note_t;
+
 // 全局状态结构
 typedef struct {
     // 显示
     int current_pose;       // 0-8
-    int current_scene;      // living room, study, bedroom, kitchen, balcony, street, cafe, shop, park, mall, riverside
+    int current_scene;      // living room, study, bedroom, kitchen, balcony, street, cafe, shop, park, mall, riverfront
     int current_outfit;     // 0-16 (0-10=wardrobe, 11-16=shop)
     uint32_t outfit_unlocked; // bitmask: bit N=1 means outfit N owned
     bool dirty;             // 需要重绘
@@ -29,10 +39,20 @@ typedef struct {
     int month;              // 1-12
     int day;                // 1-31
     int weather_icon;       // 0=sun, 1=cloud, 2=rain, 3=snow
+    float weather_low;
+    float weather_high;
     char weather_city[32];
+    char lunar_text[32];
+    char season_text[32];
     bool weather_valid;
     bool battery_valid;
-    int battery_percent;    // 0-100; valid only when battery_valid is true
+    int battery_percent;       // 0-100; valid only when battery_valid is true
+    int64_t last_status_update_ms;
+    int64_t last_weather_update_ms;
+    int64_t last_quota_update_ms;
+    int64_t last_notes_update_ms;
+    aura_note_t notes[AURA_NOTE_COUNT];
+    int note_count;
 
     // 状态
     int mood;               // 0-100
@@ -42,6 +62,12 @@ typedef struct {
     int affinity_level;     // Lv1-5
     int coins;              // beans currency (legacy field name kept for compat)
     bool companion_state_ready;
+    uint64_t personality_version; // optional server personality snapshot version
+    char zodiac_sun_sign[16];
+    char zodiac_name_zh[24];
+    char zodiac_name_en[16];
+    char zodiac_name_ja[24];
+    bool birthday_today;
     bool world_outfit_mode_ready;
     bool world_sleepwear_requested;
     bool world_sleeping;
@@ -53,9 +79,13 @@ typedef struct {
     char quota_primary_label[8];
     char quota_primary_text[24];
     int quota_primary_percent;
+    float quota_primary_remaining;
+    float quota_primary_limit;
     char quota_secondary_label[8];
     char quota_secondary_text[24];
     int quota_secondary_percent;
+    float quota_secondary_remaining;
+    float quota_secondary_limit;
     char info_notes[3][64];
 
     // 网络
@@ -72,10 +102,10 @@ typedef struct {
     // UI 交互层
     int ui_language;        // 0=zh, 1=en, 2=ja
     aura_ui_mode_t ui_mode;
+    bool continuous_dialogue_active; // 连续对话录音中：左键退出，不按住发送
     int ui_anim_tick;       // 10fps 动画 tick
-    int64_t idle_since_ms;  // monotonic start of the current settled idle period
-    bool info_board_visible;
-    bool continuous_dialogue_active;
+    int64_t idle_since_ms;  // 最近一次进入真正空闲状态的单调时钟
+    bool info_board_visible; // 静默达到阈值后显示信息板
     int mic_level;          // 0-100, 录音强度
     bool agent_panel_visible;
     int agent_progress;     // 0-100
@@ -106,9 +136,25 @@ typedef enum {
     DITHER_MODE_COUNT
 } render_dither_mode_t;
 
+/* Full-frame grayscale-to-1-bit modes used by the normal renderer and the
+ * dedicated on-device comparison firmware. */
+typedef enum {
+    FRAME_DITHER_THRESHOLD = 0,
+    FRAME_DITHER_BAYER4,
+    FRAME_DITHER_BAYER8,
+    FRAME_DITHER_BLUE_NOISE,
+    FRAME_DITHER_BLUE_NOISE_FLOYD,
+    FRAME_DITHER_FLOYD,
+    FRAME_DITHER_MODE_COUNT,
+} render_frame_dither_mode_t;
+
 void                 renderer_cycle_dither_mode(void);
 render_dither_mode_t renderer_get_dither_mode(void);
 const char          *renderer_get_dither_mode_name(void);
+void                 renderer_cycle_frame_dither_mode(void);
+void                 renderer_set_frame_dither_mode(render_frame_dither_mode_t mode);
+render_frame_dither_mode_t renderer_get_frame_dither_mode(void);
+const char          *renderer_get_frame_dither_mode_name(void);
 
 /* KEY long press: step character down 5 px (0→5→10→…→30→0). */
 void renderer_adjust_char_y_down(void);
@@ -165,6 +211,9 @@ void     renderer_draw_with_outfit_override(const aura_state_t *state,
  * Call before drawing overlays, then call renderer_apply_threshold().
  */
 void     renderer_draw_scene(const aura_state_t *state);
+
+/** Render only a scene background into the grayscale working buffer. */
+void     renderer_draw_background_preview(int scene);
 
 /** Apply threshold: convert graybuf → 1-bit framebuf. */
 void     renderer_apply_threshold(void);

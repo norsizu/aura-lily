@@ -62,8 +62,10 @@ Aura Lily is built around the Waveshare [ESP32-S3-RLCD-4.2 board](https://docs.w
 | Self-hosting | A local admin UI for Hermes, the dialogue model, ASR, TTS, dialogue quota, and an optional Soul. Firmware builds have no baked-in server endpoint. |
 | Emotion chain | Each reply starts from the model's first reaction, then is adjusted by body and stress state and by the inertia of her recent mood; the result drives the dialogue portrait and TTS tone. |
 | World ledger | Every mood, energy, and location change is recorded with before/after values and a reason; after an hour or more away, she can tell you what she has been doing. |
-| Voice settings and background tasks | One sentence changes the sleep timeout and the device confirms it; weather lookups run in the background and she reports back when idle; reminders go into the ledger. |
-| X-Ray screen | Self-hosted read-only screen that replays each turn's emotional reasoning and the day's ledger; see below. |
+| Voice settings and background tasks | Supports 17 safe voice device controls (music track/folder search, playback mode, volume, language, sleep timeout, UI panel switching) with real device receipts; purchases remain button-only on device menus; weather runs in the background. |
+| TF music & Wi-Fi file manager | Built-in TF-card music player (MP3/WAV/M4A/AAC, in-player track list, pixel animations) and Game Boy-themed Wi-Fi file manager with on-screen QR upload portal. |
+| Paper & Ink RLCD UI | 5-item bottom Dock, 2-card Store Hub, 2×3 icon Settings cards, scheduled Deep Sleep window, About Author QR card, and 35% default speaker volume. |
+| X-Ray screen | Self-hosted read-only screen with adaptive Light/Dark themes and Obsidian Cinema Fullscreen mode to replay each turn's emotional reasoning and the day's ledger; see below. |
 | Honest service errors | An empty model reply or a provider error is retried once; if it still fails, she says plainly that the service failed and suggests rephrasing or checking the server logs, instead of a filler line that sounds like her own answer. Normal model replies are no longer rewritten. |
 
 ## Architecture

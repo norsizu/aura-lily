@@ -5,6 +5,7 @@ idf_component_register(
         "display/dither.c"
         "display/renderer.c"
         "display/atlas.c"
+        "display/qr_tiny.c"
         "audio/es8311.c"
         "audio/es7210.c"
         "audio/audio_frontend.c"
@@ -17,6 +18,7 @@ idf_component_register(
         "network/wifi_manager.c"
         "network/net_discovery.c"
         "network/ws_client.c"
+        "network/file_server.c"
         "network/ota_update.c"
         "sensors/shtc3.c"
         "sensors/pcf85063.c"
@@ -25,6 +27,8 @@ idf_component_register(
         "ui/layout.c"
         "ui/status_bar.c"
         "ui/panels.c"
+        "ui/ui_icons.c"
+        "ui/ui_anim_sprites.c"
         "ui/panels_info_board.c"
         "ui/font.c"
         "ui/state_helpers.c"
@@ -53,12 +57,15 @@ idf_component_register(
         driver esp_driver_spi esp_driver_i2c esp_driver_i2s
         esp_driver_sdmmc sdmmc
         esp_adc
-        esp_wifi esp_timer esp_http_server
+        esp_wifi esp_timer esp_http_server esp_pm
         esp_http_client app_update
         nvs_flash fatfs
         spi_flash esp_psram mbedtls
         esp_websocket_client json spiffs
         esp_app_format
-        esp-sr esp_audio_simple_player
-        78__esp-opus 78__esp-opus-encoder
+        esp-sr
+        78__esp-opus-encoder 78__esp-opus
+        esp_audio_simple_player
+    EMBED_TXTFILES
+        "network/file_manager.html"
 )

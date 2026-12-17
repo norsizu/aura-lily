@@ -9,10 +9,47 @@
 esp_err_t mg_render_init(void);
 void mg_render_frame(void);
 
-/** 主菜单弹窗；volume_mode=true 时绘制音量二级菜单。 */
+/** 二级弹出菜单；volume_mode=true 时隐藏底部的版本号。 */
 void mg_draw_main_menu(uint8_t *graybuf, int sel, bool volume_mode,
                        const char *header, const char *const *opts,
                        int opt_count);
+
+/** 底部拓麻歌子式 Dock 栏（5 个一级入口 + 16x16 像素图标 + 底栏提示）。 */
+void mg_draw_bottom_dock(uint8_t *graybuf, int sel,
+                         const char *const *opts, int opt_count,
+                         const char *footer);
+
+/** 全屏 2x3 像素图标卡片设置页（6 项设置 + 实时值 + 底栏提示）。 */
+void mg_draw_settings_grid(uint8_t *graybuf, int sel,
+                           const char *title, const char *version,
+                           const char *const *titles,
+                           const char *const *values,
+                           int count, const char *footer);
+
+/** 全屏双卡片商店入口（服装店 / 甜品店，4x 像素图标 + 底栏提示）。 */
+void mg_draw_store_hub(uint8_t *graybuf, int sel, int coins,
+                       const char *title, const char *currency,
+                       const char *clothes_title, const char *clothes_sub,
+                       const char *dessert_title, const char *dessert_sub,
+                       const char *enter_label, const char *switch_label,
+                       const char *footer);
+
+/** 全屏 Studio 休眠与息屏设置面板（左：深度休眠时段，右：自动息屏时间）。 */
+void mg_draw_sleep_panel(uint8_t *graybuf, int sel, const char *title,
+                         const char *deep_title, const char *deep_val,
+                         const char *deep_desc, const char *screen_title,
+                         const char *screen_val, const char *screen_desc,
+                         const char *cycle_label, const char *footer);
+
+/** 全屏 Studio 音量调节面板（分段进度条 + 减/加触感按钮）。 */
+void mg_draw_volume_panel(uint8_t *graybuf, int sel, int volume_pct,
+                          const char *title, const char *minus_label,
+                          const char *plus_label, const char *footer);
+
+/** 全屏 Studio 列表选择页（用于 Wi-Fi / 音乐菜单 / 目录选择等二级弹窗）。 */
+void mg_draw_sheet_menu(uint8_t *graybuf, int sel, const char *title,
+                        const char *badge, const char *const *opts,
+                        int count, const char *footer);
 
 /** 服装店信息面板（叠加在已绘制的 graybuf 上）
  *  @param sel    当前浏览的商品 0-5
@@ -31,8 +68,10 @@ void mg_draw_shop_panel(uint8_t *graybuf, int sel, int coins, bool owned,
                         const char *not_owned_status, const char *balance_label,
                         const char *after_buy_label, const char *short_label,
                         const char *not_enough_label, const char *wear_label,
-                        const char *buy_label, const char *footer);
+                        const char *buy_label, bool pending,
+                        const char *pending_label, const char *footer);
 
+/** 甜品店信息面板。甜品是即时世界行为，不占用日程槽位。 */
 void mg_draw_dessert_panel(uint8_t *graybuf, int sel, int item_count, int coins,
                            const char *name, int price, const char *effect,
                            const char *title, const char *currency,
@@ -54,3 +93,11 @@ void mg_draw_wardrobe_panel(uint8_t *graybuf, int outfit_idx,
                             const char *wearable_label, const char *source_label,
                             const char *wardrobe_label, const char *wear_label,
                             const char *footer);
+
+/** 关于作者二维码页（400×300 1-bit 黑白卡片） */
+void mg_draw_about_page(uint8_t *graybuf, const char *version, const char *footer);
+
+/** 首次配网 / 绑定码 2 分钟开箱引导浮卡（避开状态栏与底部对话区） */
+void mg_draw_onboarding_card(uint8_t *graybuf, const char *title,
+                             const char *line1, const char *line2,
+                             const char *line3, const char *footer);

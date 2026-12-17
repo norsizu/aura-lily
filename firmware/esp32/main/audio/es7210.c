@@ -184,6 +184,25 @@ esp_err_t es7210_init(void)
     return ESP_OK;
 }
 
+esp_err_t es7210_power_down(void)
+{
+    int ret = 0;
+    ret |= update_bit(REG14_ADC12_MUTE, 0x03, 0x03);
+    ret |= update_bit(REG15_ADC34_MUTE, 0x03, 0x03);
+    ret |= wr(REG4B_MIC12_PWR, 0xFF);
+    ret |= wr(REG4C_MIC34_PWR, 0xFF);
+    ret |= wr(REG47_MIC1_PWR, 0xFF);
+    ret |= wr(REG48_MIC2_PWR, 0xFF);
+    ret |= wr(REG49_MIC3_PWR, 0xFF);
+    ret |= wr(REG4A_MIC4_PWR, 0xFF);
+    ret |= wr(REG41_MIC12_BIAS, 0x00);
+    ret |= wr(REG42_MIC34_BIAS, 0x00);
+    ret |= wr(REG06_POWER_DOWN, 0xFF);
+    ret |= wr(REG01_CLK_OFF, 0x7F);
+    ESP_LOGI(TAG, "ES7210 powered down for deep sleep");
+    return (ret == 0) ? ESP_OK : ESP_FAIL;
+}
+
 esp_err_t es7210_set_gain(int gain_db)
 {
     uint8_t val;

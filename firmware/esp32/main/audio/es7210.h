@@ -5,4 +5,5 @@
 #include "esp_err.h"
 
 esp_err_t es7210_init(void);
+esp_err_t es7210_power_down(void);
 esp_err_t es7210_set_gain(int gain_db);

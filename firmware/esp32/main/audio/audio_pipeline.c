@@ -21,6 +21,7 @@ static const char *TAG = "audio";
 
 static i2s_chan_handle_t s_tx_chan = NULL;
 static i2s_chan_handle_t s_rx_chan = NULL;
+static bool s_es7210_powered_down = false;
 
 // 播放队列
 typedef struct play_chunk {
@@ -48,6 +49,9 @@ static uint8_t *s_record_buf = NULL;
 static size_t s_record_pos = 0;
 static bool s_recording = false;
 static bool s_streaming = false;
+static int32_t s_dc_x_prev = 0;
+static int32_t s_dc_y_prev = 0;
+static bool s_dc_primed = false;
 
 // 播放状态
 static bool s_tx_enabled = false;
@@ -225,6 +229,9 @@ static esp_err_t ensure_rx_disabled(const char *reason)
     return ret;
 }
 
+#define TX_SAMPLES_PER_CHUNK 960
+static int16_t *s_tx_out_buf = NULL;
+
 esp_err_t audio_pipeline_init(void)
 {
     ESP_LOGI(TAG, "Initializing audio pipeline (TX=TDM, RX=TDM, 16-bit 4-slot)");
@@ -279,6 +286,14 @@ esp_err_t audio_pipeline_init(void)
 
     s_play_mutex = xSemaphoreCreateMutex();
     s_record_buf = heap_caps_malloc(RECORD_BUF_SIZE, MALLOC_CAP_SPIRAM);
+    s_tx_out_buf = heap_caps_malloc(TX_SAMPLES_PER_CHUNK * 4 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!s_tx_out_buf) {
+        s_tx_out_buf = malloc(TX_SAMPLES_PER_CHUNK * 4 * sizeof(int16_t));
+    }
+    if (!s_tx_out_buf) {
+        ESP_LOGE(TAG, "Failed to allocate TX expansion buffer");
+        return ESP_ERR_NO_MEM;
+    }
 
     ESP_LOGI(TAG, "Audio pipeline ready (TDM Philips 16-bit 4-slot)");
     return ESP_OK;
@@ -311,9 +326,15 @@ void audio_pipeline_loop(void)
                 s_output_muted = false;
             }
 
-            #define SAMPLES_PER_CHUNK 960
-            /* TDM 4-slot 16-bit: 每个源样本展开为 4 个 int16_t */
-            static int16_t out_buf[SAMPLES_PER_CHUNK * 4];
+            #define SAMPLES_PER_CHUNK TX_SAMPLES_PER_CHUNK
+            /* TDM 4-slot 16-bit: 每个源样本展开为 4 个 int16_t（存放在 PSRAM，避免占用内部 SRAM .bss） */
+            if (!s_tx_out_buf) {
+                s_tx_out_buf = heap_caps_malloc(SAMPLES_PER_CHUNK * 4 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+                if (!s_tx_out_buf) {
+                    s_tx_out_buf = malloc(SAMPLES_PER_CHUNK * 4 * sizeof(int16_t));
+                }
+            }
+            int16_t *out_buf = s_tx_out_buf;
 
             size_t src_chunk = SAMPLES_PER_CHUNK * 2;  // bytes
             if (chunk->pos + src_chunk > chunk->len) {
@@ -500,6 +521,24 @@ esp_err_t audio_queue_pcm_copy_tail_source(const uint8_t *data, size_t len, audi
     return ret;
 }
 
+esp_err_t audio_queue_tail_silence_source(audio_playback_source_t source)
+{
+    size_t silence_bytes = PLAYBACK_TAIL_SILENCE_SAMPLES * sizeof(int16_t);
+    uint8_t *copy = heap_caps_calloc(1, silence_bytes, MALLOC_CAP_SPIRAM);
+    if (!copy) {
+        ESP_LOGE(TAG, "Failed to alloc tail silence buffer: %zu bytes", silence_bytes);
+        return ESP_ERR_NO_MEM;
+    }
+
+    xSemaphoreTake(s_play_mutex, portMAX_DELAY);
+    esp_err_t ret = enqueue_playback_locked(copy, silence_bytes, true, source);
+    xSemaphoreGive(s_play_mutex);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to queue tail silence: %d", ret);
+    }
+    return ret;
+}
+
 void audio_stop_playback(void)
 {
     xSemaphoreTake(s_play_mutex, portMAX_DELAY);
@@ -567,6 +606,11 @@ esp_err_t audio_record_start_stream(void)
     start_tx_silence();
     vTaskDelay(pdMS_TO_TICKS(8));
 
+    if (s_es7210_powered_down) {
+        es7210_init();
+        s_es7210_powered_down = false;
+    }
+
     esp_err_t rx_ret = ensure_rx_enabled(NULL);
     if (rx_ret != ESP_OK) {
         stop_tx_silence();
@@ -574,8 +618,34 @@ esp_err_t audio_record_start_stream(void)
         s_streaming = false;
         return rx_ret;
     }
+    audio_record_dc_filter_reset();
     ESP_LOGI(TAG, "Recording started (stream mode, MCLK active)");
     return ESP_OK;
+}
+
+void audio_record_dc_filter_reset(void)
+{
+    s_dc_x_prev = 0;
+    s_dc_y_prev = 0;
+    s_dc_primed = false;
+}
+
+int16_t audio_record_dc_filter(int16_t raw16)
+{
+    int32_t x = (int32_t)raw16;
+    if (!s_dc_primed) {
+        s_dc_primed = true;
+        s_dc_x_prev = x;
+        s_dc_y_prev = 0;
+        return 0;
+    }
+    /* y[n] = x[n] - x[n-1] + 0.995 * y[n-1] (32604 / 32768 ~= 0.995) */
+    int32_t y = x - s_dc_x_prev + (int32_t)(((int64_t)s_dc_y_prev * 32604) >> 15);
+    s_dc_x_prev = x;
+    s_dc_y_prev = y;
+    if (y > 32767) return 32767;
+    if (y < -32768) return -32768;
+    return (int16_t)y;
 }
 
 esp_err_t audio_record_stop(uint8_t **out_data, size_t *out_len)
@@ -667,8 +737,27 @@ esp_err_t audio_i2s_keep_alive(void)
     ESP_LOGI(TAG, "TX primed with silence");
 
     es7210_init();
+    s_es7210_powered_down = false;
 
     ESP_LOGI(TAG, "I2S keep-alive for wake word (re-init ES7210)");
+    return ESP_OK;
+}
+
+esp_err_t audio_i2s_suspend_wake(void)
+{
+    s_keep_alive = false;
+    if (!s_recording && !s_streaming) {
+        (void)ensure_rx_disabled("RX disabled for deep sleep");
+    }
+    if (!s_es7210_powered_down) {
+        (void)es7210_power_down();
+        s_es7210_powered_down = true;
+    }
+    if (s_play_mutex) {
+        xSemaphoreTake(s_play_mutex, portMAX_DELAY);
+        maybe_disable_tx_locked("TX disabled for deep sleep");
+        xSemaphoreGive(s_play_mutex);
+    }
     return ESP_OK;
 }
 

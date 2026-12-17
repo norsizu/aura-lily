@@ -7,7 +7,8 @@
  * 3. UI 元素（状态条、面板）
  * 4. 对话文本
  *
- * Floyd-Steinberg dither → rlcd_set_pixel 写入 ST7305 block 布局
+ * 8x8 Bayer dither (or optional Floyd-Steinberg) → rlcd_set_pixel 写入
+ * ST7305 block 布局
  */
 #include "renderer.h"
 #include "aura_config.h"
@@ -17,6 +18,8 @@
 #include "status_bar.h"
 #include "panels.h"
 #include "panels_info_board.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include <string.h>
@@ -49,6 +52,9 @@ static uint8_t s_gamma_lut[256];
 
 /* --- Active dither mode --- */
 static render_dither_mode_t s_dither_mode = DITHER_HYBRID_INK;
+/* Use one deterministic ordered phase for scenes and pre-baked portraits.
+ * Floyd-Steinberg makes full-frame redraws look inconsistent on the RLCD. */
+static render_frame_dither_mode_t s_frame_dither_mode = FRAME_DITHER_BAYER8;
 
 /* --- Character vertical offset: +25px confirmed good --- */
 static int s_char_y_offset = 25;
@@ -62,16 +68,30 @@ static const char *s_dither_names[DITHER_MODE_COUNT] = {
     "Hybrid Ink",
 };
 
-#define RENDERER_ENABLE_FLOYD_DITHER 0
-#if RENDERER_ENABLE_FLOYD_DITHER
+static const char *s_frame_dither_names[FRAME_DITHER_MODE_COUNT] = {
+    "Threshold 128",
+    "Bayer 4x4",
+    "Bayer 8x8",
+    "Blue noise",
+    "Blue noise + Floyd",
+    "Floyd-Steinberg",
+};
+
+#define BACKGROUND_BLACK_LOCK_THRESHOLD 12
+#define BACKGROUND_WHITE_LOCK_THRESHOLD 243
 #define DITHER_BLACK_LOCK_THRESHOLD 8
 #define DITHER_WHITE_LOCK_THRESHOLD 245
-#endif
+#define BLUE_NOISE_SIZE 64
+#define BLUE_NOISE_PIXELS (BLUE_NOISE_SIZE * BLUE_NOISE_SIZE)
 
 // 帧缓冲
 static uint8_t *s_graybuf = NULL;     // 灰度工作缓冲 (400*300 bytes)
 static uint8_t *s_framebuf = NULL;    // ST7305 block 格式 1-bit 输出 (15000 bytes)
 static uint8_t *s_scene_buf = NULL;   // 场景缓存，避免动画时反复读 SPIFFS
+static int16_t *s_frame_err_a = NULL; // Floyd-Steinberg 当前行误差
+static int16_t *s_frame_err_b = NULL; // Floyd-Steinberg 下一行误差
+static uint8_t *s_blue_noise = NULL;  // progressive best-candidate rank map
+static uint16_t *s_blue_dist = NULL;  // scratch distance map during generation
 
 // Atlas 缓存
 static atlas_t s_atlas = {0};
@@ -91,6 +111,7 @@ static int s_preview_bbox_pose = -1;
 static const uint8_t *s_preview_bbox_data = NULL;
 static int s_preview_content_left = 0;
 static int s_preview_content_right = -1;
+static int s_preview_content_bottom = -1;
 
 /* Outfit atlases reserve horizontal headroom for asymmetric gestures. Keep
  * the loader compatible with older 220px cells while allowing new 320px
@@ -105,6 +126,69 @@ static void fill_fallback_background(uint8_t *buf)
         uint8_t val = (uint8_t)(255 - (y * 200 / RLCD_HEIGHT));
         memset(buf + y * RLCD_WIDTH, val, RLCD_WIDTH);
     }
+}
+
+/*
+ * Build a tiled progressive best-candidate mask. For every possible gray
+ * level, the first N ranked pixels are well separated instead of forming the
+ * regular grid produced by Bayer. The map is generated once at boot so the
+ * pattern stays stable between frames and does not flicker.
+ */
+static uint32_t blue_noise_next(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static void generate_blue_noise_map(void)
+{
+    if (!s_blue_noise || !s_blue_dist) return;
+
+    memset(s_blue_noise, 0, BLUE_NOISE_PIXELS);
+    for (int i = 0; i < BLUE_NOISE_PIXELS; i++) {
+        s_blue_dist[i] = UINT16_MAX;
+    }
+
+    uint32_t rng = 0x6d2b79f5u;
+    for (int rank = 0; rank < BLUE_NOISE_PIXELS; rank++) {
+        int start = (int)(blue_noise_next(&rng) % BLUE_NOISE_PIXELS);
+        int best = start;
+        uint16_t best_dist = 0;
+        for (int n = 0; n < BLUE_NOISE_PIXELS; n++) {
+            int idx = start + n;
+            if (idx >= BLUE_NOISE_PIXELS) idx -= BLUE_NOISE_PIXELS;
+            if (s_blue_dist[idx] > best_dist) {
+                best = idx;
+                best_dist = s_blue_dist[idx];
+            }
+        }
+
+        s_blue_noise[best] = (uint8_t)((rank * 255) / (BLUE_NOISE_PIXELS - 1));
+        int bx = best % BLUE_NOISE_SIZE;
+        int by = best / BLUE_NOISE_SIZE;
+        for (int y = 0; y < BLUE_NOISE_SIZE; y++) {
+            int dy = y - by;
+            if (dy < 0) dy = -dy;
+            if (dy > BLUE_NOISE_SIZE / 2) dy = BLUE_NOISE_SIZE - dy;
+            for (int x = 0; x < BLUE_NOISE_SIZE; x++) {
+                int dx = x - bx;
+                if (dx < 0) dx = -dx;
+                if (dx > BLUE_NOISE_SIZE / 2) dx = BLUE_NOISE_SIZE - dx;
+                int idx = y * BLUE_NOISE_SIZE + x;
+                uint16_t d2 = (uint16_t)(dx * dx + dy * dy);
+                if (d2 < s_blue_dist[idx]) s_blue_dist[idx] = d2;
+            }
+        }
+        /* 启动生成蓝噪掩码耗时数秒，定期让步防止触发 IDLE1 看门狗告警 */
+        if ((rank & 0xFF) == 0xFF) {
+            vTaskDelay(1);
+        }
+    }
+    ESP_LOGI(TAG, "Blue-noise mask generated: %dx%d", BLUE_NOISE_SIZE, BLUE_NOISE_SIZE);
 }
 
 static void ensure_scene_loaded(int scene)
@@ -176,11 +260,21 @@ void renderer_init(void)
                                     MALLOC_CAP_SPIRAM);
     s_char_err_b = heap_caps_calloc(CHARACTER_ERROR_STRIDE, sizeof(int16_t),
                                     MALLOC_CAP_SPIRAM);
+    s_frame_err_a = heap_caps_calloc(RLCD_WIDTH + 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_frame_err_b = heap_caps_calloc(RLCD_WIDTH + 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_blue_noise = heap_caps_malloc(BLUE_NOISE_PIXELS, MALLOC_CAP_SPIRAM);
+    s_blue_dist = heap_caps_malloc(BLUE_NOISE_PIXELS * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
 
     if (!s_graybuf || !s_framebuf || !s_scene_buf || !s_pose_buf ||
-        !s_char_err_a || !s_char_err_b) {
+        !s_char_err_a || !s_char_err_b || !s_frame_err_a || !s_frame_err_b) {
         ESP_LOGE(TAG, "Failed to allocate framebuffers!");
         return;
+    }
+
+    if (s_blue_noise && s_blue_dist) {
+        generate_blue_noise_map();
+    } else {
+        ESP_LOGW(TAG, "Blue-noise buffers unavailable; using Bayer fallback");
     }
 
     /* Precompute gamma-1.6 LUT used by DITHER_THRESH_BOOST */
@@ -339,8 +433,8 @@ static const char * const s_outfit_files[] = {
     ASSETS_BASE_PATH "/outfits/pajama.bin",     /* 0 睡衣   免费默认 */
     ASSETS_BASE_PATH "/outfits/dress.bin",      /* 1 洋装   免费     */
     ASSETS_BASE_PATH "/outfits/nightdress.bin", /* 2 睡裙   50       */
-    ASSETS_BASE_PATH "/outfits/casual_a.bin",   /* 3 休闲装1 50      */
-    ASSETS_BASE_PATH "/outfits/professional.bin", /* 4 职业装 60      */
+    ASSETS_BASE_PATH "/outfits/casual_a.bin",   /* 3 休闲装 50       */
+    ASSETS_BASE_PATH "/outfits/professional.bin", /* 4 职业装 60     */
     ASSETS_BASE_PATH "/outfits/winter.bin",     /* 5 冬装   70       */
     ASSETS_BASE_PATH "/outfits/qipao.bin",      /* 6 旗袍   80       */
     ASSETS_BASE_PATH "/outfits/mamian.bin",     /* 7 马面裙 80       */
@@ -348,16 +442,57 @@ static const char * const s_outfit_files[] = {
 };
 #define OUTFIT_FILE_COUNT ((int)(sizeof(s_outfit_files) / sizeof(s_outfit_files[0])))
 
+/* Outfit atlases live in the SPIFFS "assets" partition, which an OTA only
+ * refreshes through the manifest "resources" section.  0.15.36 renamed slot 4
+ * from casual_b.bin to professional.bin; devices that took that app update
+ * from a manifest without resources still hold the old file name, so 职业装
+ * rendered as an empty screen ("工作装看不见了", 2026-09-06).  The legacy
+ * alias keeps the character visible on such a partition, and the free day
+ * dress is the last resort so a missing file never blanks the character. */
+static const char * const s_outfit_legacy_files[] = {
+    NULL, NULL, NULL, NULL,
+    ASSETS_BASE_PATH "/outfits/" "casual_b.bin", /* 4 legacy alias before 0.15.36 */
+    NULL, NULL, NULL, NULL,
+};
+#define OUTFIT_FALLBACK_INDEX 1                 /* dress: free, unlocked everywhere */
+
+static bool outfit_atlas_load(int requested)
+{
+    /* Cache under the requested value (even out of range) so a bad index
+     * does not reopen the file every frame; the clamped slot is what loads. */
+    int idx = requested;
+    if (idx < 0 || idx >= OUTFIT_FILE_COUNT) idx = 0;
+    atlas_free(&s_atlas);
+    s_loaded_custom_path[0] = '\0';
+    if (atlas_load(s_outfit_files[idx], &s_atlas) == ESP_OK) {
+        s_loaded_outfit = requested;
+        return true;
+    }
+    const char *legacy = idx < (int)(sizeof(s_outfit_legacy_files) / sizeof(s_outfit_legacy_files[0]))
+                             ? s_outfit_legacy_files[idx] : NULL;
+    if (legacy && atlas_load(legacy, &s_atlas) == ESP_OK) {
+        ESP_LOGW(TAG, "Outfit atlas missing: %s; using legacy %s", s_outfit_files[idx], legacy);
+        s_loaded_outfit = requested;
+        return true;
+    }
+    if (idx != OUTFIT_FALLBACK_INDEX &&
+        atlas_load(s_outfit_files[OUTFIT_FALLBACK_INDEX], &s_atlas) == ESP_OK) {
+        ESP_LOGW(TAG, "Outfit atlas missing: %s; using %s",
+                 s_outfit_files[idx], s_outfit_files[OUTFIT_FALLBACK_INDEX]);
+        /* Remember the requested index so the failing open is not retried
+         * every frame; a resource OTA reboots the device and reloads. */
+        s_loaded_outfit = requested;
+        return true;
+    }
+    ESP_LOGW(TAG, "Outfit atlas missing: %s (no fallback available)", s_outfit_files[idx]);
+    s_loaded_outfit = -1;
+    return false;
+}
+
 static void render_character(const aura_state_t *state)
 {
     if (state->current_outfit != s_loaded_outfit) {
-        atlas_free(&s_atlas);
-        int idx = state->current_outfit;
-        if (idx < 0 || idx >= OUTFIT_FILE_COUNT) idx = 0;
-        if (atlas_load(s_outfit_files[idx], &s_atlas) == ESP_OK) {
-            s_loaded_outfit = state->current_outfit;
-            s_loaded_custom_path[0] = '\0';
-        }
+        outfit_atlas_load(state->current_outfit);
     }
 
     if (!s_atlas.data || !s_pose_buf) return;
@@ -419,13 +554,20 @@ static bool render_character_path(const char *path, int pose)
 static void render_ui(const aura_state_t *state)
 {
     status_bar_draw(s_graybuf, RLCD_WIDTH, state);
-    if (state->info_board_visible &&
+
+    /* The information board is the settled idle surface. Any interaction,
+     * dialogue, menu, or background agent work returns to the established UI
+     * panels so those workflows remain fully usable. */
+    const bool show_info_board =
+        state->info_board_visible &&
         state->ui_mode == AURA_UI_IDLE &&
         state->dialogue_ticks_left <= 0 &&
-        !state->agent_panel_visible) {
+        !state->agent_panel_visible;
+    if (show_info_board) {
         panels_draw_info_board(s_graybuf, RLCD_WIDTH, RLCD_HEIGHT, state);
         return;
     }
+
     panels_draw_left(s_graybuf, RLCD_WIDTH, RLCD_HEIGHT, state);
     panels_draw_right(s_graybuf, RLCD_WIDTH, RLCD_HEIGHT, state);
     panels_draw_dialogue(s_graybuf, RLCD_WIDTH, RLCD_HEIGHT, state);
@@ -448,17 +590,71 @@ static void threshold_to_st7305(const uint8_t *gray, uint8_t *fb)
     }
 }
 
-#if RENDERER_ENABLE_FLOYD_DITHER
-static void dither_to_st7305_floyd(const uint8_t *gray, uint8_t *fb)
+/*
+ * Preserve scene midtones on the 1-bit panel without spreading error into
+ * nearby UI pixels. Most UI and character pixels are already 0/254/255, so
+ * the lock thresholds keep those edges clean while the ordered pattern
+ * carries background gradients and soft shadows.
+ */
+static void dither_to_st7305_ordered(const uint8_t *gray, uint8_t *fb,
+                                     const uint8_t *table, int size)
+{
+    set_frame_white(fb);
+    for (int y = 0; y < RLCD_HEIGHT; y++) {
+        for (int x = 0; x < RLCD_WIDTH; x++) {
+            uint8_t value = gray[y * RLCD_WIDTH + x];
+            bool black;
+            if (value <= BACKGROUND_BLACK_LOCK_THRESHOLD) {
+                black = true;
+            } else if (value >= BACKGROUND_WHITE_LOCK_THRESHOLD) {
+                black = false;
+            } else {
+                int mask = size - 1;
+                black = value <= table[(y & mask) * size + (x & mask)];
+            }
+            if (black) {
+                rlcd_set_pixel(fb, x, y, true);
+            }
+        }
+    }
+}
+
+static void dither_to_st7305_blue_noise(const uint8_t *gray, uint8_t *fb)
+{
+    if (!s_blue_noise) {
+        dither_to_st7305_ordered(gray, fb, &s_bayer8[0][0], 8);
+        return;
+    }
+
+    set_frame_white(fb);
+    for (int y = 0; y < RLCD_HEIGHT; y++) {
+        for (int x = 0; x < RLCD_WIDTH; x++) {
+            uint8_t value = gray[y * RLCD_WIDTH + x];
+            bool black;
+            if (value <= BACKGROUND_BLACK_LOCK_THRESHOLD) {
+                black = true;
+            } else if (value >= BACKGROUND_WHITE_LOCK_THRESHOLD) {
+                black = false;
+            } else {
+                uint8_t threshold = s_blue_noise[(y & (BLUE_NOISE_SIZE - 1)) *
+                                                  BLUE_NOISE_SIZE +
+                                                  (x & (BLUE_NOISE_SIZE - 1))];
+                black = value <= threshold;
+            }
+            if (black) {
+                rlcd_set_pixel(fb, x, y, true);
+            }
+        }
+    }
+}
+
+static void dither_to_st7305_floyd(const uint8_t *gray, uint8_t *fb,
+                                   bool blue_bias)
 {
     set_frame_white(fb);
 
-    // 误差缓冲 (只需要当前行+下一行)
-    // 固定分配，用 swap 标记切换
-    int16_t *err_a = heap_caps_calloc(RLCD_WIDTH + 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    int16_t *err_b = heap_caps_calloc(RLCD_WIDTH + 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
-
-    if (!err_a || !err_b) {
+    // 误差缓冲在 renderer_init() 一次性分配，避免每帧申请/释放造成碎片。
+    if (!s_frame_err_a || !s_frame_err_b) {
         // 回退到简单阈值
         ESP_LOGW(TAG, "Dither alloc failed, using threshold");
         for (int y = 0; y < RLCD_HEIGHT; y++) {
@@ -468,14 +664,12 @@ static void dither_to_st7305_floyd(const uint8_t *gray, uint8_t *fb)
                 }
             }
         }
-        if (err_a) heap_caps_free(err_a);
-        if (err_b) heap_caps_free(err_b);
         return;
     }
 
     // +1 偏移方便 x-1 访问
-    int16_t *cur  = err_a + 1;
-    int16_t *next = err_b + 1;
+    int16_t *cur  = s_frame_err_a + 1;
+    int16_t *next = s_frame_err_b + 1;
 
     // 初始化第一行
     for (int x = 0; x < RLCD_WIDTH; x++) {
@@ -511,8 +705,16 @@ static void dither_to_st7305_floyd(const uint8_t *gray, uint8_t *fb)
             if (old_val < 0) old_val = 0;
             if (old_val > 255) old_val = 255;
 
-            // 阈值化
-            bool is_black = (old_val < 128);
+            // A small blue-noise threshold bias breaks residual directional
+            // structure without stacking a second full dither pass.
+            int threshold = 128;
+            if (blue_bias && s_blue_noise) {
+                uint8_t blue = s_blue_noise[(y & (BLUE_NOISE_SIZE - 1)) *
+                                            BLUE_NOISE_SIZE +
+                                            (x & (BLUE_NOISE_SIZE - 1))];
+                threshold += ((int)blue - 128) / 2;
+            }
+            bool is_black = (old_val < threshold);
             int16_t new_val = is_black ? 0 : 255;
             int16_t error = old_val - new_val;
 
@@ -539,10 +741,7 @@ static void dither_to_st7305_floyd(const uint8_t *gray, uint8_t *fb)
         next = tmp;
     }
 
-    heap_caps_free(err_a);
-    heap_caps_free(err_b);
 }
-#endif
 
 void renderer_draw_scene(const aura_state_t *state)
 {
@@ -551,13 +750,36 @@ void renderer_draw_scene(const aura_state_t *state)
     render_ui(state);
 }
 
+void renderer_draw_background_preview(int scene)
+{
+    aura_state_t preview = {0};
+    preview.current_scene = scene;
+    render_background(&preview);
+}
+
 void renderer_apply_threshold(void)
 {
-#if RENDERER_ENABLE_FLOYD_DITHER
-    dither_to_st7305_floyd(s_graybuf, s_framebuf);
-#else
-    threshold_to_st7305(s_graybuf, s_framebuf);
-#endif
+    switch (s_frame_dither_mode) {
+        case FRAME_DITHER_BAYER4:
+            dither_to_st7305_ordered(s_graybuf, s_framebuf, &s_bayer4[0][0], 4);
+            break;
+        case FRAME_DITHER_BAYER8:
+            dither_to_st7305_ordered(s_graybuf, s_framebuf, &s_bayer8[0][0], 8);
+            break;
+        case FRAME_DITHER_BLUE_NOISE:
+            dither_to_st7305_blue_noise(s_graybuf, s_framebuf);
+            break;
+        case FRAME_DITHER_BLUE_NOISE_FLOYD:
+            dither_to_st7305_floyd(s_graybuf, s_framebuf, true);
+            break;
+        case FRAME_DITHER_FLOYD:
+            dither_to_st7305_floyd(s_graybuf, s_framebuf, false);
+            break;
+        case FRAME_DITHER_THRESHOLD:
+        default:
+            threshold_to_st7305(s_graybuf, s_framebuf);
+            break;
+    }
 }
 
 uint8_t *renderer_get_graybuf(void)
@@ -576,12 +798,8 @@ void renderer_draw(const aura_state_t *state)
     // 3. UI
     render_ui(state);
 
-    // 4. 灰度 → 1-bit：默认保持简单阈值，优先保证 UI/墙纸/动画背景干净稳定。
-#if RENDERER_ENABLE_FLOYD_DITHER
-    dither_to_st7305_floyd(s_graybuf, s_framebuf);
-#else
-    threshold_to_st7305(s_graybuf, s_framebuf);
-#endif
+    // 4. 灰度 → 1-bit：背景抖动保留中间灰度，纯 UI 像素保持干净。
+    renderer_apply_threshold();
 }
 
 void renderer_draw_with_outfit_override(const aura_state_t *state,
@@ -604,11 +822,7 @@ void renderer_draw_with_outfit_override(const aura_state_t *state,
 
     render_ui(state);
 
-#if RENDERER_ENABLE_FLOYD_DITHER
-    dither_to_st7305_floyd(s_graybuf, s_framebuf);
-#else
-    threshold_to_st7305(s_graybuf, s_framebuf);
-#endif
+    renderer_apply_threshold();
 }
 
 uint8_t *renderer_get_framebuffer(void)
@@ -624,6 +838,34 @@ void renderer_cycle_dither_mode(void)
 {
     s_dither_mode = (render_dither_mode_t)((s_dither_mode + 1) % DITHER_MODE_COUNT);
     ESP_LOGI(TAG, "Dither mode → %d: %s", s_dither_mode, s_dither_names[s_dither_mode]);
+}
+
+void renderer_cycle_frame_dither_mode(void)
+{
+    s_frame_dither_mode = (render_frame_dither_mode_t)
+        ((s_frame_dither_mode + 1) % FRAME_DITHER_MODE_COUNT);
+    ESP_LOGI(TAG, "Frame dither mode -> %d: %s",
+             s_frame_dither_mode, s_frame_dither_names[s_frame_dither_mode]);
+}
+
+void renderer_set_frame_dither_mode(render_frame_dither_mode_t mode)
+{
+    if (mode < 0 || mode >= FRAME_DITHER_MODE_COUNT) {
+        mode = FRAME_DITHER_FLOYD;
+    }
+    s_frame_dither_mode = mode;
+    ESP_LOGI(TAG, "Frame dither mode -> %d: %s",
+             s_frame_dither_mode, s_frame_dither_names[s_frame_dither_mode]);
+}
+
+render_frame_dither_mode_t renderer_get_frame_dither_mode(void)
+{
+    return s_frame_dither_mode;
+}
+
+const char *renderer_get_frame_dither_mode_name(void)
+{
+    return s_frame_dither_names[s_frame_dither_mode];
 }
 
 render_dither_mode_t renderer_get_dither_mode(void)
@@ -658,15 +900,15 @@ int renderer_get_char_y_offset(void)
  * Outfit name lookup (matches outfit_files[] order in render_character)
  * -------------------------------------------------------------------------*/
 static const char * const s_outfit_names[] = {
-    "睡衣", "洋装", "睡裙", "休闲装1", "职业装",
+    "睡衣", "连衣裙", "睡裙", "休闲装", "职业装",
     "冬装", "旗袍", "马面裙", "汉服",
 };
 static const char * const s_outfit_names_en[] = {
-    "Pajamas", "Dress", "Nightdress", "Casual A", "Professional",
+    "Pajamas", "Dress", "Nightdress", "Casual", "Professional",
     "Winter", "Qipao", "Mamian Skirt", "Hanfu",
 };
 static const char * const s_outfit_names_ja[] = {
-    "パジャマ", "ワンピース", "ネグリジェ", "カジュアルA", "仕事着",
+    "パジャマ", "ワンピース", "ネグリジェ", "カジュアル", "仕事着",
     "冬服", "チャイナ", "馬面裙", "漢服",
 };
 #define OUTFIT_NAME_COUNT ((int)(sizeof(s_outfit_names) / sizeof(s_outfit_names[0])))
@@ -705,10 +947,7 @@ void renderer_draw_character_preview(int outfit_idx, int dst_x, int dst_y)
     if (!s_pose_buf) return;
 
     if (outfit_idx != s_loaded_outfit) {
-        atlas_free(&s_atlas);
-        if (atlas_load(s_outfit_files[outfit_idx], &s_atlas) == ESP_OK) {
-            s_loaded_outfit = outfit_idx;
-        }
+        outfit_atlas_load(outfit_idx);
     }
     if (!s_atlas.data) return;
 
@@ -757,10 +996,7 @@ void renderer_draw_character_preview_fit(int outfit_idx, int dst_x, int dst_y,
     if (!s_pose_buf || max_w <= 0 || max_h <= 0) return;
 
     if (outfit_idx != s_loaded_outfit) {
-        atlas_free(&s_atlas);
-        if (atlas_load(s_outfit_files[outfit_idx], &s_atlas) == ESP_OK) {
-            s_loaded_outfit = outfit_idx;
-        }
+        outfit_atlas_load(outfit_idx);
     }
     if (!s_atlas.data) return;
 
@@ -828,10 +1064,7 @@ void renderer_draw_character_preview_crop(int outfit_idx, int dst_x, int dst_y,
     if (!s_pose_buf || view_w <= 0 || view_h <= 0) return;
 
     if (outfit_idx != s_loaded_outfit) {
-        atlas_free(&s_atlas);
-        if (atlas_load(s_outfit_files[outfit_idx], &s_atlas) == ESP_OK) {
-            s_loaded_outfit = outfit_idx;
-        }
+        outfit_atlas_load(outfit_idx);
     }
     if (!s_atlas.data) return;
 
@@ -850,19 +1083,76 @@ void renderer_draw_character_preview_crop(int outfit_idx, int dst_x, int dst_y,
      * proportionally instead of silently cutting off a hand or hair strand. */
     int content_left;
     int content_right;
+    int content_bottom;
     if (s_preview_bbox_outfit == outfit_idx &&
         s_preview_bbox_pose == pose_idx &&
         s_preview_bbox_data == s_atlas.data) {
         content_left = s_preview_content_left;
         content_right = s_preview_content_right;
+        content_bottom = s_preview_content_bottom;
     } else {
         content_left = src_w;
         content_right = -1;
+        content_bottom = -1;
+        if (src_w <= ATLAS_MAX_CELL_WIDTH) {
+            uint16_t col_ink[ATLAS_MAX_CELL_WIDTH] = {0};
+            for (int y = 0; y < src_h; y++) {
+                const uint8_t *row = &s_pose_buf[y * src_w];
+                for (int x = 0; x < src_w; x++) {
+                    if (row[x] < 0xFE) {
+                        col_ink[x]++;
+                    }
+                }
+            }
+            /* Pick the heaviest contiguous horizontal ink cluster (bridging
+             * small gaps <= 12 cols) so 1-2px neighbor cell bleed cannot shrink
+             * the preview scale. */
+            int best_l = 0, best_r = -1;
+            uint32_t best_mass = 0;
+            int x = 0;
+            while (x < src_w) {
+                while (x < src_w && col_ink[x] == 0) x++;
+                if (x >= src_w) break;
+                int seg_l = x;
+                int seg_r = x;
+                uint32_t mass = 0;
+                while (x < src_w) {
+                    if (col_ink[x] > 0) {
+                        mass += col_ink[x];
+                        seg_r = x;
+                        x++;
+                    } else {
+                        int j = x;
+                        while (j < src_w && (j - x) <= 12 && col_ink[j] == 0) j++;
+                        if (j < src_w && (j - x) <= 12 && col_ink[j] > 0) {
+                            x = j;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if (mass > best_mass) {
+                    best_mass = mass;
+                    best_l = seg_l;
+                    best_r = seg_r;
+                }
+            }
+            if (best_mass > 0) {
+                content_left = best_l;
+                content_right = best_r;
+            }
+        }
+        int scan_l = (content_right >= content_left) ? content_left : 0;
+        int scan_r = (content_right >= content_left) ? content_right : (src_w - 1);
         for (int y = 0; y < src_h; y++) {
-            for (int x = 0; x < src_w; x++) {
-                if (s_pose_buf[y * src_w + x] == 0xFF) continue;
-                if (x < content_left) content_left = x;
-                if (x > content_right) content_right = x;
+            const uint8_t *row = &s_pose_buf[y * src_w];
+            for (int x = scan_l; x <= scan_r; x++) {
+                if (row[x] == 0xFF) continue;
+                if (content_right < content_left) {
+                    if (x < content_left) content_left = x;
+                    if (x > content_right) content_right = x;
+                }
+                if (y > content_bottom) content_bottom = y;
             }
         }
         s_preview_bbox_outfit = outfit_idx;
@@ -870,6 +1160,7 @@ void renderer_draw_character_preview_crop(int outfit_idx, int dst_x, int dst_y,
         s_preview_bbox_data = s_atlas.data;
         s_preview_content_left = content_left;
         s_preview_content_right = content_right;
+        s_preview_content_bottom = content_bottom;
     }
 
     bool scaled_preview = content_right >= content_left &&
@@ -878,8 +1169,9 @@ void renderer_draw_character_preview_crop(int outfit_idx, int dst_x, int dst_y,
     int src_y0 = src_top_y;
     int scale_num = 1;
     int scale_den = 1;
+    int span_h = view_h - 1;
     if (scaled_preview) {
-        const int margin = 4;
+        const int margin = 3;
         src_x0 = content_left - margin;
         if (src_x0 < 0) src_x0 = 0;
         int src_x1 = content_right + margin;
@@ -891,15 +1183,21 @@ void renderer_draw_character_preview_crop(int outfit_idx, int dst_x, int dst_y,
         scale_num = view_w;
         scale_den = source_region_w;
 
-        /* Keep the established top framing, but make the source window tall
-         * enough for the same uniform scale. Clamp it to the atlas. */
-        int source_region_h = (view_h * scale_den + scale_num - 1) / scale_num;
-        if (source_region_h > src_h) source_region_h = src_h;
-        if (src_y0 < 0) src_y0 = 0;
-        if (src_y0 + source_region_h > src_h) {
-            src_y0 = src_h - source_region_h;
-            if (src_y0 < 0) src_y0 = 0;
+        /* Bottom-align against the visible torso bottom so wide poses do not
+         * float above the preview card border. */
+        span_h = ((view_h - 1) * scale_den + scale_num / 2) / scale_num;
+    } else if (content_right >= content_left) {
+        src_x0 = (content_left + content_right + 1 - view_w) / 2;
+        if (src_x0 < 0) src_x0 = 0;
+        if (src_w > view_w && src_x0 + view_w > src_w) {
+            src_x0 = src_w - view_w;
         }
+    }
+
+    int max_bottom = (content_bottom >= 0 && content_bottom < src_h)
+        ? content_bottom : (src_h - 1);
+    if (src_y0 + span_h > max_bottom) {
+        src_y0 = max_bottom - span_h;
     }
 
     for (int y = 0; y < view_h; y++) {

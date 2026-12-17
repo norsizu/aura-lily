@@ -5,7 +5,7 @@ import re
 import time
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Mapping
 
 from .city_names import normalize_city_name
 from .query_context import is_weather_question
@@ -148,6 +148,378 @@ def sleep_timeout_receipt_reply(minutes: int, receipt: dict[str, Any]) -> str:
     return "当前固件还不支持这项操作，所以我不能说已经完成。"
 
 
+SAFE_DAILY_DEVICE_ACTIONS: frozenset[str] = frozenset(
+    {
+        "play_music",
+        "pause_music",
+        "resume_music",
+        "stop_music",
+        "next_music",
+        "prev_music",
+        "set_music_mode",
+        "list_music",
+        "list_music_folders",
+        "get_music_status",
+        "set_language",
+        "set_volume",
+        "get_volume",
+        "set_sleep_timeout",
+        "get_sleep_timeout",
+        "set_scene",
+        "ui_control",
+    }
+)
+
+_VOICE_PURCHASE_INFO_QUERY_RE = re.compile(
+    r"(?:多少钱|什么价格|价格|怎么获得|怎么赚|有什么效果|有什么变化|有哪些|哪几种|什么规则)"
+)
+_VOICE_PURCHASE_OR_CONSUME_RE = re.compile(
+    r"(?:买|购买|解锁|下单|付钱|花金币买|帮我买|给我买|给你买).{0,12}"
+    r"(?:服装|衣服|穿搭|睡衣|睡裙|旗袍|汉服|马面裙|连衣裙|职业装|冬装|便服|甜品|甜点|点心|布丁|焦糖布丁|冰淇淋|铜锣烧|芭菲|蛋糕|草莓蛋糕|莓果挞|圣代|千层)"
+    r"|(?:喂|吃|点一份|点个|来一份|来个).{0,10}(?:甜品|甜点|点心|布丁|焦糖布丁|冰淇淋|云朵冰淇淋|铜锣烧|红豆铜锣烧|芭菲|抹茶芭菲|草莓蛋糕|莓果挞|巧克力圣代|庆祝千层)"
+)
+
+
+def is_voice_purchase_or_consume_request(text: str) -> bool:
+    """Return True when voice text asks to buy/unlock/feed shop, outfit, or dessert items."""
+    raw = str(text or "").strip()
+    if not raw or _VOICE_PURCHASE_INFO_QUERY_RE.search(raw):
+        return False
+    return bool(_VOICE_PURCHASE_OR_CONSUME_RE.search(raw))
+
+
+_GENERIC_MUSIC_QUERY_STOPWORDS = frozenset(
+    {
+        "",
+        "音乐",
+        "歌",
+        "歌曲",
+        "歌单",
+        "本地音乐",
+        "一首",
+        "一首歌",
+        "一曲",
+        "一点",
+        "点",
+        "下",
+        "一下",
+        "随便",
+        "随便一首",
+        "放起来",
+    }
+)
+
+
+def _parse_cn_or_int(raw_token: str) -> int | None:
+    token = str(raw_token or "").strip()
+    if not token:
+        return None
+    if token.isdigit():
+        return int(token)
+    return _chinese_number(token)
+
+
+_DEVICE_ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("next_music", re.compile(
+        r"(?:播放|播|放|切到?|跳到?|来)?(?:下|另)一(?:首|曲)(?:歌)?"
+        r"|换(?:一首|首|一曲|曲)(?:歌)?|切歌"
+    )),
+    ("prev_music", re.compile(
+        r"(?:播放|播|放|切到?|回到?)?上一(?:首|曲)(?:歌)?"
+    )),
+    ("resume_music", re.compile(
+        r"(?:继续|恢复|接着)(?:放歌|播放|放音乐|听歌|音乐|放|播)"
+    )),
+    ("pause_music", re.compile(r"(?:暂停|先停一下)(?:播放|音乐|歌|放歌)|(?:音乐|放歌|播放)暂停")),
+    ("stop_music", re.compile(r"(?:停止|关掉|关闭|结束)(?:播放|音乐|歌|放歌)|别放了|别放歌了|别播了|不听歌了|不想听歌了")),
+    ("set_music_mode", re.compile(
+        r"单曲循环|单曲重复|随机播放|乱序播放|打乱播放|顺序播放|列表循环|按顺序播(?:放)?"
+    )),
+    ("list_music_folders", re.compile(
+        r"(?:有什么|有哪些|查看|看看|列出).{0,6}(?:音乐|歌单|歌曲)?(?:文件夹|目录|专辑)"
+    )),
+    ("list_music", re.compile(
+        r"(?:有什么|有哪些|查看|看看|列出).{0,6}(?:音乐|歌单|歌曲|歌)|歌单里有什么|卡里有什么歌"
+    )),
+    ("get_music_status", re.compile(
+        r"(?:现在|当前|正在)(?:放|播|播放)(?:的是|的)?(?:什么歌|哪首歌|啥歌)|这首歌叫什么|音乐播放状态"
+    )),
+    ("ui_control", re.compile(
+        r"(?:打开|进入|切到|切换到|看看)(?:音乐|播放器)(?:界面|页面|屏)?"
+        r"|(?:打开|开启|进入)(?:Wi-?Fi)?(?:传歌|文件传输|传文件)(?:界面|页面|模式)?|我要传(?:歌|文件)"
+        r"|(?:关闭|退出)(?:音乐界面|传歌|文件传输|当前界面|当前页面)|返回主界面",
+        re.I,
+    )),
+    ("play_music", re.compile(
+        r"(?:播放|放)(?:一首|一点|点|下)?(?:音乐|歌|歌曲)"
+        r"|(?:来|给我来|我想听)(?:一点|点|一首|首)?(?:音乐|歌|歌曲)"
+        r"|播一首歌|开始播放|音乐放起来|我想听歌"
+        r"|(?:播放|点播|我想听|来一首|来首|放一首|放首)(?!.{0,4}(?:视频|电影|电视|新闻|天气|录音|故事|广播|相声|有声书|教程))"
+        r"(?:[^\s，。！？!?]{1,24}(?:文件夹|的歌|的音乐)|[^\s，。！？!?]{1,24})"
+        r"|放[^\s，。！？!?]{1,24}(?:文件夹|的歌|的音乐)"
+    )),
+    ("set_language", re.compile(
+        r"(?:切换|切到|改成|换成|设成|设为|用).{0,8}(?:中文|汉语|普通话|英文|英语|日文|日语)"
+        r"|switch\s+(?:language\s+)?to\s+(?:english|chinese|japanese)"
+        r"|日本語(?:に|へ)(?:切り替え|変更|し)",
+        re.I,
+    )),
+    ("get_volume", re.compile(r"(?:现在|当前|查一下|看看).{0,4}(?:音量|声音)(?:是多少|多少|多大)?")),
+    ("set_volume", re.compile(
+        r"(?:音量|声音).{0,12}(?:调|设|改|变|最大|最小|静音)|(?:调大|调小|增大|减小|提高|降低).{0,8}(?:音量|声音)"
+        r"|^(?:大声一点|大声点|小声一点|小声点|静音|声音大一点|声音小一点)[，。！？!?\s]*$"
+    )),
+    ("get_sleep_timeout", re.compile(r"(?:现在|当前|查一下|看看).{0,4}(?:休眠|睡眠|待机)时间(?:是多少|多少|多久)?")),
+    ("set_sleep_timeout", SLEEP_TIMEOUT_RE),
+)
+
+_ACTIONS_REQUIRING_PAYLOAD = frozenset({
+    "set_music_mode",
+    "set_language",
+    "ui_control",
+    "set_volume",
+    "set_sleep_timeout",
+})
+
+
+def extract_device_action_payload(action: str, text: str) -> dict[str, Any]:
+    """Extract deterministic device-action parameters from a voice utterance."""
+    raw = str(text or "").strip()
+    clean_action = str(action or "").strip()
+    if not raw or not clean_action:
+        return {}
+
+    if clean_action == "play_music":
+        stripped = re.sub(r"[，。！？!?；;\s]+$", "", raw)
+        folder = ""
+        query = ""
+        folder_match = re.search(
+            r"(?:播放|放|听|打开)?([^\s，。！？!?]{1,32}?)\s*文件夹(?:里的?|中的?|的)?([^\s，。！？!?]{0,32})$",
+            stripped,
+        )
+        if folder_match:
+            folder_cand = re.sub(r"^(?:播放|放|听|来|给我来|我想听|点播|的)+", "", folder_match.group(1)).strip()
+            tail_cand = folder_match.group(2).strip()
+            if folder_cand and folder_cand not in _GENERIC_MUSIC_QUERY_STOPWORDS:
+                folder = folder_cand
+            if tail_cand and tail_cand not in _GENERIC_MUSIC_QUERY_STOPWORDS:
+                query = re.sub(r"(?:的歌|的音乐|歌曲|音乐|歌)$", "", tail_cand).strip()
+        else:
+            prefix_folder = re.search(
+                r"(?:播放|放|听)?文件夹\s*([^\s，。！？!?]{1,32})",
+                stripped,
+            )
+            if prefix_folder:
+                folder_cand = prefix_folder.group(1).strip()
+                if folder_cand and folder_cand not in _GENERIC_MUSIC_QUERY_STOPWORDS:
+                    folder = folder_cand
+            else:
+                q_match = re.search(
+                    r"(?:请|麻烦)?(?:帮我|给我)?(?:播放|放|听|点播|我想听|来一首|来首|播一首|播)"
+                    r"(?:一点|点|一下|下|一首|首|一曲|曲)?\s*(.+)$",
+                    stripped,
+                )
+                if q_match:
+                    cand = q_match.group(1).strip()
+                    cand = re.sub(r"^(?:一点|点|一下|下|一首|首|一曲|曲)+", "", cand).strip()
+                    cand = re.sub(r"(?:的歌|的音乐|歌曲|音乐|歌|吧|呀|呢|啊)$", "", cand).strip()
+                    cand = re.sub(r"(?:的)$", "", cand).strip()
+                    if cand and cand not in _GENERIC_MUSIC_QUERY_STOPWORDS:
+                        query = cand
+        payload: dict[str, Any] = {}
+        if folder:
+            payload["folder"] = folder
+        if query:
+            payload["query"] = query
+        return payload
+
+    if clean_action == "set_music_mode":
+        if "单曲" in raw:
+            return {"mode": "repeat_one"}
+        if "随机" in raw or "乱序" in raw or "打乱" in raw:
+            return {"mode": "shuffle"}
+        if "顺序" in raw or "列表循环" in raw:
+            return {"mode": "sequential"}
+        return {}
+
+    if clean_action == "set_language":
+        low = raw.lower()
+        if any(tok in low for tok in ("英文", "英语", "english")):
+            return {"language": "en"}
+        if any(tok in low for tok in ("日文", "日语", "日本語", "japanese")):
+            return {"language": "ja"}
+        if any(tok in low for tok in ("中文", "汉语", "普通话", "chinese")):
+            return {"language": "zh"}
+        return {}
+
+    if clean_action == "ui_control":
+        if any(tok in raw for tok in ("关闭", "退出", "返回主界面")):
+            return {"target": "close"}
+        if any(tok in raw for tok in ("传歌", "传文件", "文件传输")):
+            return {"target": "file_transfer"}
+        if any(tok in raw for tok in ("音乐", "播放器")):
+            return {"target": "music"}
+        return {}
+
+    if clean_action == "set_volume":
+        if "静音" in raw or "最小" in raw:
+            return {"volume": 0}
+        if "最大" in raw:
+            return {"volume": 100}
+        if any(tok in raw for tok in ("调大", "大声", "增大", "提高", "大一点", "高一点", "音量加")):
+            return {"delta": 15}
+        if any(tok in raw for tok in ("调小", "小声", "减小", "降低", "小一点", "低一点", "音量减")):
+            return {"delta": -15}
+        num_match = re.search(
+            r"(?:调到|调成|调为|设为|设成|设置为|改成|改为|百分之)\s*([0-9零一二两三四五六七八九十百]{1,5})\s*%?"
+            r"|(\d{1,3})\s*%?",
+            raw,
+        )
+        if num_match:
+            token = num_match.group(1) or num_match.group(2) or ""
+            vol = _parse_cn_or_int(token)
+            if vol is not None:
+                return {"volume": max(0, min(100, vol))}
+        return {}
+
+    if clean_action == "set_sleep_timeout":
+        minutes = parse_sleep_timeout_request(raw)
+        if minutes is not None:
+            return {"minutes": minutes}
+        return {}
+
+    return {}
+
+
+def parse_device_action_request(text: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse safe daily voice control requests into (action, payload) or None."""
+    raw = str(text or "").strip()
+    if not raw or is_voice_purchase_or_consume_request(raw):
+        return None
+    for action, pattern in _DEVICE_ACTION_PATTERNS:
+        if not pattern.search(raw):
+            continue
+        payload = extract_device_action_payload(action, raw)
+        if action in _ACTIONS_REQUIRING_PAYLOAD and not payload:
+            continue
+        return action, payload
+    return None
+
+
+def device_action_receipt_reply(
+    action: str,
+    payload: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+) -> str:
+    """Format an honest spoken reply from a firmware action_result receipt."""
+    clean_action = str(action or receipt.get("action") or "").strip()
+    status = str(receipt.get("status") or "").strip().lower()
+    code = str(receipt.get("code") or "").strip().lower()
+    detail = receipt.get("detail") if isinstance(receipt.get("detail"), Mapping) else {}
+    result: dict[str, Any] = {**dict(payload or {}), **dict(detail), **dict(receipt)}
+
+    if clean_action == "set_sleep_timeout":
+        minutes = result.get("minutes")
+        return sleep_timeout_receipt_reply(int(minutes) if minutes is not None else 0, dict(receipt))
+
+    if status == "timeout":
+        return "设备没回我确认，刚才那步操作还没确定完成。"
+    if status == "unsupported" or code == "action_not_supported_by_firmware":
+        return "当前固件版本还不支持这项操作，所以我不能说已经完成。"
+    if status != "ok":
+        if code == "device_offline":
+            return "设备现在不在线，连上后再试，目前操作还没有执行。"
+        if code == "storage_locked":
+            return "现在正在无线传歌模式，先退出传歌才能播放音乐。"
+        if code == "track_not_found":
+            return "没有在音乐库里找到匹配的歌曲或文件夹。"
+        if code == "no_prev_track":
+            return "前面没有上一首歌的播放记录。"
+        if code == "invalid_music_mode":
+            return "只支持顺序播放、随机播放或单曲循环。"
+        if code in {"wifi_required", "needs_wifi"}:
+            return "当前还没有连上 Wi-Fi，连网后才能打开文件传输。"
+        if code == "invalid_ui_target":
+            return "不支持打开这个界面。"
+        return "这项操作刚才没有成功完成，先跟你说清楚，免得误以为弄好了。"
+
+    if clean_action == "play_music":
+        if result.get("queued") is True:
+            return "马上播放。"
+        track = str(result.get("track") or result.get("title") or "").strip()
+        return f"已开始播放{track}。" if track else "已开始播放。"
+    if clean_action == "pause_music":
+        return "播放已暂停。"
+    if clean_action == "resume_music":
+        track = str(result.get("track") or result.get("title") or "").strip()
+        return f"已继续播放{track}。" if track else "已继续播放。"
+    if clean_action == "stop_music":
+        return "播放已停止。"
+    if clean_action == "next_music":
+        track = str(result.get("track") or result.get("title") or "").strip()
+        return f"已切到下一首：{track}。" if track else "已切到下一首。"
+    if clean_action == "prev_music":
+        track = str(result.get("track") or result.get("title") or "").strip()
+        return f"已切到上一首：{track}。" if track else "已切到上一首。"
+    if clean_action == "set_music_mode":
+        mode_value = str(result.get("mode") or "").strip().lower()
+        mode_replies = {
+            "sequential": "已切换为顺序播放。",
+            "shuffle": "已切换为随机播放。",
+            "repeat_one": "已切换为单曲循环。",
+        }
+        return mode_replies.get(mode_value, "播放模式已更新。")
+    if clean_action == "list_music":
+        files = result.get("files") if isinstance(result.get("files"), (list, tuple)) else []
+        count = result.get("music_file_count") or len(files)
+        if files:
+            preview = "、".join(str(name) for name in files[:5])
+            return f"音乐库里共有{int(count)}首歌，比如：{preview}。"
+        return f"音乐库里共有{int(count)}首歌。" if count else "音乐库里还没有可播放的歌曲。"
+    if clean_action == "list_music_folders":
+        folders = result.get("folders") if isinstance(result.get("folders"), (list, tuple)) else []
+        clean_folders = [str(item) for item in folders if str(item).strip()]
+        if clean_folders:
+            return f"现在有这些音乐文件夹：{'、'.join(clean_folders[:6])}。"
+        return "目前只有默认的音乐根目录。"
+    if clean_action == "get_music_status":
+        active = bool(result.get("active"))
+        paused = bool(result.get("paused"))
+        track = str(result.get("title") or result.get("track") or "").strip()
+        if not active:
+            return "当前没有在播放音乐。"
+        state_label = "已暂停" if paused else "正在播放"
+        return f"当前{state_label}：{track}。" if track else f"音乐{state_label}。"
+    if clean_action == "set_volume":
+        volume = result.get("volume")
+        if isinstance(volume, int) and not isinstance(volume, bool) and 0 <= volume <= 100:
+            return f"音量已调到{volume}%。"
+        return "音量已更新。"
+    if clean_action == "get_volume":
+        volume = result.get("volume")
+        if isinstance(volume, int) and not isinstance(volume, bool) and 0 <= volume <= 100:
+            return f"当前音量是{volume}%。"
+        return "已查到当前音量。"
+    if clean_action == "get_sleep_timeout":
+        minutes = result.get("minutes")
+        return f"当前休眠时间是{int(minutes)}分钟。" if minutes is not None else "已查到当前休眠时间。"
+    if clean_action == "set_language":
+        lang = str(result.get("language") or "").strip().lower()
+        lang_names = {"zh": "中文", "en": "英文", "ja": "日文"}
+        return f"设备语言已切换为{lang_names[lang]}。" if lang in lang_names else "设备语言已切换。"
+    if clean_action == "set_scene":
+        return "场景已切换。"
+    if clean_action == "ui_control":
+        target = str(result.get("target") or "").strip().lower()
+        target_replies = {
+            "music": "已打开音乐界面。",
+            "file_transfer": "已打开Wi-Fi文件传输界面，请在浏览器打开屏幕上的地址传歌。",
+            "close": "已关闭当前界面。",
+        }
+        return target_replies.get(target, "界面已更新。")
+    return "已经按要求调整好了。"
+
+
 def _weather_needs_forecast(raw: str, route: str) -> bool:
     """天气类问题指向非当前时段时返回 True（本地实况缓存答不了，要联网查预报）。"""
     value = str(raw or "")
@@ -241,6 +613,18 @@ def execute_voice_turn(
             route=route,
             continue_listening=True,
             mode=runtime.fast_reply_mode,
+        )
+    if is_voice_purchase_or_consume_request(raw):
+        return _result(
+            VoiceTurnVerdict.SPEAK_NOW,
+            started,
+            "purchase_menu_only",
+            speak="服装和甜品的购买或投喂需要在设备菜单的服装店、甜品店界面按按键确认，语音不会直接下单扣金币。",
+            emotion="calm",
+            route=route,
+            continue_listening=False,
+            mode=runtime.fast_reply_mode,
+            extra_debug={"purchase_blocked_on_voice": {"local_complete": True, "blocked": True}},
         )
     fixed_reply = _fixed_short_reply(raw)
     if fixed_reply:

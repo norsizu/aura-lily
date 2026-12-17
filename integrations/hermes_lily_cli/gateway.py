@@ -77,7 +77,14 @@ try:
     from integrations.aura_persona_gateway.state_rules import apply_time_recovery, compute_affinity_level
     from integrations.aura_persona_gateway.store import LilyPersonaStore
     from integrations.aura_persona_gateway.trace_data import read_state_at as trace_read_state_at
-    from integrations.aura_persona_gateway.voice_turn import parse_sleep_timeout_request, sleep_timeout_receipt_reply
+    from integrations.aura_persona_gateway.voice_turn import (
+        SAFE_DAILY_DEVICE_ACTIONS,
+        device_action_receipt_reply,
+        is_voice_purchase_or_consume_request,
+        parse_device_action_request,
+        parse_sleep_timeout_request,
+        sleep_timeout_receipt_reply,
+    )
     from integrations.aura_persona_gateway.weather import (
         cached_user_weather_snapshot,
         refresh_cached_weather_if_needed,
@@ -109,6 +116,10 @@ except ImportError:  # pragma: no cover - tiny builds can run the HTTP bridge on
     read_note_signal = None
     read_pinned_notes = None
     trace_read_state_at = None
+    SAFE_DAILY_DEVICE_ACTIONS = frozenset()
+    device_action_receipt_reply = None
+    is_voice_purchase_or_consume_request = None
+    parse_device_action_request = None
     parse_sleep_timeout_request = None
     sleep_timeout_receipt_reply = None
     load_aura_runtime_config = None
@@ -523,6 +534,7 @@ class TurnState:
     fw_version: str = ""
     supports_local_audio: bool = False
     supports_sleep_timeout: bool = False
+    device_actions: set[str] = field(default_factory=set)
     language: str = "zh"
     started_at: float = 0.0
     audio_bytes: int = 0
@@ -893,7 +905,14 @@ async def handle_text_message(websocket: Any, config: GatewayConfig, state: Turn
         state.fw_version = str(device.get("fw_version") or body.get("fw_version") or "").strip()
         state.supports_local_audio = firmware_supports_local_audio(state.fw_version)
         capabilities = payload.get("capabilities") if isinstance(payload.get("capabilities"), dict) else {}
-        state.supports_sleep_timeout = bool(capabilities.get("set_sleep_timeout"))
+        raw_actions = capabilities.get("device_actions")
+        if isinstance(raw_actions, (list, tuple, set)):
+            state.device_actions = {str(item).strip() for item in raw_actions if str(item).strip()}
+        else:
+            state.device_actions = set()
+        state.supports_sleep_timeout = bool(
+            capabilities.get("set_sleep_timeout") or ("set_sleep_timeout" in state.device_actions)
+        )
         state.language = _payload_language(payload, body, state.language)
         state.device_public_ip = _public_ip_from_payload(payload, body) or state.device_public_ip
         log_gateway(
@@ -1794,7 +1813,7 @@ async def _run_voice_turn(websocket: Any, config: GatewayConfig, state: TurnStat
         )
         return
 
-    if await maybe_handle_sleep_timeout_request(websocket, runtime_config, state, asr.text):
+    if await maybe_handle_device_action_request(websocket, runtime_config, state, asr.text):
         return
 
     await send_json(websocket, {
@@ -3117,6 +3136,64 @@ async def maybe_handle_sleep_timeout_request(websocket: Any, runtime_config: Any
     return True
 
 
+async def maybe_handle_device_action_request(websocket: Any, runtime_config: Any, state: TurnState, transcript: str) -> bool:
+    """Handle purchase menu guard and safe daily voice actions (music/volume/UI/sleep)."""
+    if callable(is_voice_purchase_or_consume_request) and is_voice_purchase_or_consume_request(transcript):
+        await cancel_bridge_speculative(state, reason="device_action")
+        await send_dialogue_and_tts(
+            websocket,
+            runtime_config,
+            state,
+            "服装和甜品的购买或投喂需要在设备菜单的服装店、甜品店界面按按键确认，语音不会直接下单扣金币。",
+            ok=True,
+            transcript=transcript,
+            voice_turn={"decision_path": "purchase_menu_only", "blocked": True},
+        )
+        return True
+
+    if await maybe_handle_sleep_timeout_request(websocket, runtime_config, state, transcript):
+        return True
+
+    if not callable(parse_device_action_request):
+        return False
+    parsed = parse_device_action_request(transcript)
+    if parsed is None:
+        return False
+    action, action_payload = parsed
+    if SAFE_DAILY_DEVICE_ACTIONS and action not in SAFE_DAILY_DEVICE_ACTIONS:
+        return False
+
+    await cancel_bridge_speculative(state, reason="device_action")
+    supported = action in state.device_actions or (action == "set_sleep_timeout" and state.supports_sleep_timeout)
+    if supported:
+        receipt = await dispatch_device_action(websocket, state, action, {**action_payload, "state_version": 1})
+    else:
+        receipt = {"action": action, "status": "unsupported", "code": "action_not_supported_by_firmware"}
+    ok = str(receipt.get("status") or "") == "ok"
+    log_gateway(
+        "device_action_receipt",
+        turn_id=state.turn_id,
+        action=action,
+        status=receipt.get("status"),
+        code=receipt.get("code"),
+    )
+    reply = (
+        device_action_receipt_reply(action, action_payload, receipt)
+        if callable(device_action_receipt_reply)
+        else ""
+    )
+    await send_dialogue_and_tts(
+        websocket,
+        runtime_config,
+        state,
+        reply,
+        ok=ok,
+        transcript=transcript,
+        voice_turn={"decision_path": "device_action_receipt", "action": action, "action_receipt": receipt},
+    )
+    return True
+
+
 def device_turn_busy(state: TurnState) -> bool:
     """设备正在录音或这一轮还在处理/播报。"""
     for task in (state.processing_task, state.recording_watchdog_task):
@@ -3323,6 +3400,28 @@ def maybe_schedule_voice_reminder(
             companion_record_reminder("cancel")
         return
     reminder_id = str(reminder.get("reminder_id") or "").strip()
+    raw_replace_ids = reminder.get("reschedule_replace_ids")
+    cleaned_replace_ids = (
+        [
+            str(item).strip()
+            for item in raw_replace_ids
+            if str(item).strip() and str(item).strip() != reminder_id
+        ]
+        if isinstance(raw_replace_ids, list)
+        else []
+    )
+    if cleaned_replace_ids:
+        for old_rid in cleaned_replace_ids:
+            old_task = _SCHEDULED_REMINDERS.pop(old_rid, None)
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+            _SCHEDULED_REMINDER_INFO.pop(old_rid, None)
+        log_gateway(
+            "reminder_reschedule_replaced",
+            replaced=len(cleaned_replace_ids),
+            reminder_ids=",".join(cleaned_replace_ids),
+            new_reminder_id=reminder_id,
+        )
     fire_at = float(reminder.get("fire_at_epoch") or 0)
     announce = str(reminder.get("announce_text") or "").strip()
     if not reminder_id or not announce or fire_at <= time.time():
@@ -5959,6 +6058,14 @@ async def synthesize_and_stream_stepfun_ws_tts(
         )
     model = str(getattr(runtime_config, "tts_model", "") or "").strip()
     ws_url = stepfun_ws_tts_url(getattr(runtime_config, "tts_base_url", ""), model=model)
+    slot_released = False
+
+    def _release_slot() -> None:
+        nonlocal slot_released
+        if not slot_released:
+            slot.release()
+            slot_released = True
+
     try:
         if not ws_url:
             return TtsResult(ok=False, detail="StepFun WS TTS URL unavailable", latency_ms=_elapsed_ms(started))
@@ -5969,12 +6076,94 @@ async def synthesize_and_stream_stepfun_ws_tts(
         timeout = max(1.0, float(getattr(runtime_config, "tts_timeout_seconds", 15) or 15))
         total_audio_bytes = 0
         audio_chunk_count = 0
+        rx_audio_bytes = 0
         first_audio_ms = 0
         first_chunk_ms = 0
         sentence_count = 0
         done_seen = False
         final_frame_sent = False
+        device_disconnected = False
+        rx_error_detail = ""
         audio_timing = AudioChunkTiming(started)
+        audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        rx_task: asyncio.Task[None] | None = None
+        tx_task: asyncio.Task[None] | None = None
+
+        async def _tx_loop() -> None:
+            nonlocal device_disconnected, total_audio_bytes, audio_chunk_count, first_audio_ms
+            try:
+                while True:
+                    device_audio = await audio_queue.get()
+                    if device_audio is None or device_disconnected:
+                        return
+                    frame_count = (len(device_audio) + TTS_CHUNK_BYTES - 1) // TTS_CHUNK_BYTES
+                    try:
+                        await send_tts_pcm_stream(
+                            websocket,
+                            turn_id,
+                            device_audio,
+                            stream_id=stream_id,
+                            is_final=False,
+                            timing=audio_timing,
+                        )
+                    except (ConnectionClosed, ConnectionResetError, BrokenPipeError):
+                        device_disconnected = True
+                        if rx_task is not None and not rx_task.done():
+                            rx_task.cancel()
+                        return
+                    total_audio_bytes += len(device_audio)
+                    audio_chunk_count += frame_count
+                    if not first_audio_ms:
+                        first_audio_ms = audio_timing.first_audio_ms or _elapsed_ms(started)
+            except asyncio.CancelledError:
+                if device_disconnected:
+                    return
+                raise
+
+        async def _rx_loop(step_ws: Any) -> None:
+            nonlocal sentence_count, first_chunk_ms, rx_audio_bytes, done_seen, rx_error_detail
+            try:
+                while True:
+                    if device_disconnected:
+                        return
+                    raw_message = await asyncio.wait_for(step_ws.recv(), timeout=timeout)
+                    event = _json_object(raw_message)
+                    event_type = str(event.get("type") or "")
+                    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                    if event_type == "tts.response.error":
+                        rx_error_detail = _stepfun_error_detail(data)
+                        return
+                    if event_type == "tts.response.sentence.start":
+                        sentence_count += 1
+                        if not first_chunk_ms:
+                            first_chunk_ms = _elapsed_ms(started)
+                        continue
+                    if event_type == "tts.response.audio.delta":
+                        pcm = _stepfun_audio_delta(data)
+                        if not pcm:
+                            continue
+                        device_audio = _tts_audio_for_device(pcm, source_rate=source_rate)
+                        if device_audio:
+                            rx_audio_bytes += len(device_audio)
+                            audio_queue.put_nowait(device_audio)
+                        continue
+                    if event_type == "tts.response.audio.done":
+                        if not rx_audio_bytes:
+                            pcm = _stepfun_audio_delta(data)
+                            if pcm:
+                                device_audio = _tts_audio_for_device(pcm, source_rate=source_rate)
+                                if device_audio:
+                                    rx_audio_bytes += len(device_audio)
+                                    audio_queue.put_nowait(device_audio)
+                        done_seen = True
+                        return
+            except asyncio.CancelledError:
+                if device_disconnected:
+                    return
+                raise
+            finally:
+                audio_queue.put_nowait(None)
+
         async with ws_connect(
             ws_url,
             additional_headers={"Authorization": f"Bearer {api_key}"},
@@ -5983,6 +6172,7 @@ async def synthesize_and_stream_stepfun_ws_tts(
             ping_interval=20,
             ping_timeout=20,
             max_size=8 * 1024 * 1024,
+            max_queue=None,
         ) as step_ws:
             session_id = await _stepfun_ws_wait_session_id(step_ws, timeout=timeout)
             await step_ws.send(json.dumps(
@@ -6007,70 +6197,52 @@ async def synthesize_and_stream_stepfun_ws_tts(
                 ensure_ascii=False,
                 separators=(",", ":"),
             ))
-            while True:
-                raw_message = await asyncio.wait_for(step_ws.recv(), timeout=timeout)
-                event = _json_object(raw_message)
-                event_type = str(event.get("type") or "")
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                if event_type == "tts.response.error":
-                    return TtsResult(
-                        ok=False,
-                        detail=_stepfun_error_detail(data),
-                        audio_chunk_count=audio_chunk_count,
-                        audio_bytes=total_audio_bytes,
-                        latency_ms=_elapsed_ms(started),
-                        first_chunk_ms=first_chunk_ms,
-                        first_audio_ms=first_audio_ms,
-                        source_sample_rate=source_rate,
-                        device_sample_rate=DEVICE_SAMPLE_RATE,
-                        streamed=True,
-                        **audio_chunk_timing_summary(audio_timing),
-                    )
-                if event_type == "tts.response.sentence.start":
-                    sentence_count += 1
-                    if not first_chunk_ms:
-                        first_chunk_ms = _elapsed_ms(started)
-                    continue
-                if event_type == "tts.response.audio.delta":
-                    pcm = _stepfun_audio_delta(data)
-                    if not pcm:
-                        continue
-                    device_audio = _tts_audio_for_device(pcm, source_rate=source_rate)
-                    frame_count = (len(device_audio) + TTS_CHUNK_BYTES - 1) // TTS_CHUNK_BYTES
-                    await send_tts_pcm_stream(
-                        websocket,
-                        turn_id,
-                        device_audio,
-                        stream_id=stream_id,
-                        is_final=False,
-                        timing=audio_timing,
-                    )
-                    total_audio_bytes += len(device_audio)
-                    audio_chunk_count += frame_count
-                    if not first_audio_ms:
-                        first_audio_ms = audio_timing.first_audio_ms or _elapsed_ms(started)
-                    continue
-                if event_type == "tts.response.audio.done":
-                    if not total_audio_bytes:
-                        pcm = _stepfun_audio_delta(data)
-                        if pcm:
-                            device_audio = _tts_audio_for_device(pcm, source_rate=source_rate)
-                            frame_count = (len(device_audio) + TTS_CHUNK_BYTES - 1) // TTS_CHUNK_BYTES
-                            await send_tts_pcm_stream(
-                                websocket,
-                                turn_id,
-                                device_audio,
-                                stream_id=stream_id,
-                                is_final=is_final,
-                                timing=audio_timing,
-                            )
-                            final_frame_sent = bool(is_final)
-                            total_audio_bytes += len(device_audio)
-                            audio_chunk_count += frame_count
-                            if not first_audio_ms:
-                                first_audio_ms = audio_timing.first_audio_ms or _elapsed_ms(started)
-                    done_seen = True
-                    break
+            try:
+                tx_task = asyncio.create_task(_tx_loop())
+                rx_task = asyncio.create_task(_rx_loop(step_ws))
+                await rx_task
+            except BaseException:
+                for task_ref in (rx_task, tx_task):
+                    if task_ref is not None and not task_ref.done():
+                        task_ref.cancel()
+                for task_ref in (rx_task, tx_task):
+                    if task_ref is not None:
+                        try:
+                            await task_ref
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                raise
+        _release_slot()
+        if tx_task is not None:
+            await tx_task
+        if device_disconnected:
+            return TtsResult(
+                ok=False,
+                detail="device_connection_closed",
+                audio_chunk_count=audio_chunk_count,
+                audio_bytes=total_audio_bytes,
+                latency_ms=_elapsed_ms(started),
+                first_chunk_ms=first_chunk_ms,
+                first_audio_ms=first_audio_ms,
+                source_sample_rate=source_rate,
+                device_sample_rate=DEVICE_SAMPLE_RATE,
+                streamed=True,
+                **audio_chunk_timing_summary(audio_timing),
+            )
+        if rx_error_detail:
+            return TtsResult(
+                ok=False,
+                detail=rx_error_detail,
+                audio_chunk_count=audio_chunk_count,
+                audio_bytes=total_audio_bytes,
+                latency_ms=_elapsed_ms(started),
+                first_chunk_ms=first_chunk_ms,
+                first_audio_ms=first_audio_ms,
+                source_sample_rate=source_rate,
+                device_sample_rate=DEVICE_SAMPLE_RATE,
+                streamed=True,
+                **audio_chunk_timing_summary(audio_timing),
+            )
     except asyncio.TimeoutError:
         return TtsResult(ok=False, detail="StepFun WS TTS timeout", latency_ms=_elapsed_ms(started))
     except (OSError, ConnectionClosed, ValueError, json.JSONDecodeError) as exc:
@@ -6082,7 +6254,7 @@ async def synthesize_and_stream_stepfun_ws_tts(
         _stepfun_ws_tts_mark_failure(detail)
         return TtsResult(ok=False, detail=detail, latency_ms=_elapsed_ms(started))
     finally:
-        slot.release()
+        _release_slot()
 
     if is_final and not final_frame_sent:
         await send_tts_binary(websocket, turn_id, b"", stream_id=stream_id, is_final=True)
@@ -6151,6 +6323,11 @@ class StepfunWsTtsSession:
         self._connect_cm: Any = None
         self._step_ws: Any = None
         self._receiver_task: asyncio.Task[None] | None = None
+        self._sender_task: asyncio.Task[None] | None = None
+        self._audio_queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+        self._rx_audio_bytes = 0
+        self.device_disconnected = False
+        self._closed = False
         self.first_text_ms = 0
         self.first_chunk_abs_ms = 0
         self.first_audio_abs_ms = 0
@@ -6172,11 +6349,13 @@ class StepfunWsTtsSession:
         self._hold_first_at = 0.0
 
     def is_healthy(self) -> bool:
-        if self.error_detail:
+        if self.error_detail or self.device_disconnected or self._closed:
             return False
         if self._step_ws is None:
             return False
         if self._receiver_task is None:
+            return False
+        if self._sender_task is not None and self._sender_task.done():
             return False
         return not self._receiver_task.done()
 
@@ -6208,6 +6387,7 @@ class StepfunWsTtsSession:
             ping_interval=20,
             ping_timeout=20,
             max_size=8 * 1024 * 1024,
+            max_queue=None,
         )
         try:
             self._step_ws = await self._connect_cm.__aenter__()
@@ -6223,8 +6403,31 @@ class StepfunWsTtsSession:
                 _stepfun_ws_tts_mark_failure(_ws_exception_detail("StepFun WS TTS", exc))
             await self.close()
             raise
+        self._sender_task = asyncio.create_task(self._device_sender_loop())
         self._receiver_task = asyncio.create_task(self._receive_loop())
         return self
+
+    async def _close_upstream_ws(self) -> None:
+        connect_cm = self._connect_cm
+        step_ws = self._step_ws
+        self._connect_cm = None
+        self._step_ws = None
+        if connect_cm is not None:
+            try:
+                await connect_cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+        elif step_ws is not None:
+            maybe_close_ws = getattr(step_ws, "close", None)
+            if callable(maybe_close_ws):
+                try:
+                    await maybe_close_ws()
+                except Exception:
+                    pass
+        slot = self._slot
+        self._slot = None
+        if slot is not None:
+            slot.release()
 
     async def send_text(self, text: str) -> None:
         clean = str(text or "").strip()
@@ -6261,11 +6464,27 @@ class StepfunWsTtsSession:
         if self._receiver_task:
             # _receive_loop already applies an idle timeout to each recv. A total
             # timeout here truncates healthy long-form synthesis.
-            await self._receiver_task
-        await self._release_hold("finish")
+            try:
+                await self._receiver_task
+            except asyncio.CancelledError:
+                if not self.device_disconnected:
+                    raise
+        await self._close_upstream_ws()
+        if self._sender_task:
+            try:
+                await self._sender_task
+            except asyncio.CancelledError:
+                if not self.device_disconnected:
+                    raise
+        if not self.device_disconnected:
+            await self._release_hold("finish")
         await self.close()
-        if is_final and (self.audio_bytes or not self.error_detail):
-            await send_tts_binary(self.websocket, self.turn_id, b"", stream_id=self.stream_id, is_final=True)
+        if is_final and not self.device_disconnected and (self.audio_bytes or not self.error_detail):
+            try:
+                await send_tts_binary(self.websocket, self.turn_id, b"", stream_id=self.stream_id, is_final=True)
+            except (ConnectionClosed, ConnectionResetError, BrokenPipeError):
+                self.device_disconnected = True
+                self.error_detail = self.error_detail or "device_connection_closed"
         first_text_ms = self.first_text_ms or 0
         first_chunk_ms = max(0, self.first_chunk_abs_ms - first_text_ms) if self.first_chunk_abs_ms else 0
         first_audio_ms = max(0, self.first_audio_abs_ms - first_text_ms) if self.first_audio_abs_ms else 0
@@ -6288,6 +6507,7 @@ class StepfunWsTtsSession:
         )
 
     async def close(self) -> None:
+        self._closed = True
         if self._receiver_task and not self._receiver_task.done():
             self._receiver_task.cancel()
             try:
@@ -6296,20 +6516,68 @@ class StepfunWsTtsSession:
                 pass
             except Exception:
                 pass
-        if self._connect_cm is not None:
+        if self._sender_task and not self._sender_task.done():
+            self._sender_task.cancel()
             try:
-                await self._connect_cm.__aexit__(None, None, None)
+                await self._sender_task
+            except (asyncio.CancelledError, ConnectionClosed):
+                pass
             except Exception:
                 pass
-        self._connect_cm = None
-        self._step_ws = None
-        if self._slot is not None:
-            self._slot.release()
-            self._slot = None
+        await self._close_upstream_ws()
+
+    def _enqueue_audio_delta(self, data: dict[str, Any]) -> None:
+        if self.warm and not self.text_count:
+            return
+        pcm = _stepfun_audio_delta(data)
+        if not pcm:
+            return
+        device_audio = _tts_audio_for_device(pcm, source_rate=self.source_rate)
+        if not device_audio:
+            return
+        self._rx_audio_bytes += len(device_audio)
+        self._audio_queue.put_nowait(("audio", device_audio))
+
+    async def _device_sender_loop(self) -> None:
+        try:
+            while True:
+                item = await self._audio_queue.get()
+                if item is None:
+                    return
+                if self.device_disconnected or self._closed:
+                    return
+                kind, payload = item
+                if kind == "audio":
+                    await self._dispatch_device_audio(payload)
+                    if self.device_disconnected:
+                        return
+                elif kind == "release_hold":
+                    await self._release_hold(str(payload or "done"))
+        except asyncio.CancelledError:
+            if self.device_disconnected or self._closed:
+                return
+            raise
+
+    async def _dispatch_device_audio(self, device_audio: bytes) -> None:
+        self.audio_bytes += len(device_audio)
+        if not self.first_audio_abs_ms:
+            self.first_audio_abs_ms = _elapsed_ms(self.started)
+            self.first_audio_event.set()
+        if self._holding:
+            if not self._hold_chunks:
+                self._hold_first_at = time.monotonic()
+            self._hold_chunks.append(device_audio)
+            self._hold_bytes += len(device_audio)
+            if self._hold_ready():
+                await self._release_hold("ready")
+            return
+        await self._send_device_audio(device_audio)
 
     async def _receive_loop(self) -> None:
         try:
             while True:
+                if self.device_disconnected:
+                    return
                 if self.warm and not self.text_count:
                     raw_message = await self._step_ws.recv()
                 else:
@@ -6326,15 +6594,17 @@ class StepfunWsTtsSession:
                         self.first_chunk_abs_ms = _elapsed_ms(self.started)
                     continue
                 if event_type == "tts.response.audio.delta":
-                    await self._send_audio_delta(data)
+                    self._enqueue_audio_delta(data)
                     continue
                 if event_type == "tts.response.audio.done":
-                    if not self.audio_bytes:
-                        await self._send_audio_delta(data)
+                    if not self._rx_audio_bytes:
+                        self._enqueue_audio_delta(data)
                     self.done_seen = True
-                    await self._release_hold("done")
+                    self._audio_queue.put_nowait(("release_hold", "done"))
                     return
         except asyncio.CancelledError:
+            if self.device_disconnected or self._closed:
+                return
             raise
         except asyncio.TimeoutError:
             self.error_detail = self.error_detail or "StepFun WS TTS timeout"
@@ -6343,6 +6613,8 @@ class StepfunWsTtsSession:
             self.error_detail = self.error_detail or _ws_exception_detail("StepFun WS TTS", exc)
             _stepfun_ws_tts_mark_failure(self.error_detail)
             return
+        finally:
+            self._audio_queue.put_nowait(None)
 
     async def _send_audio_delta(self, data: dict[str, Any]) -> None:
         if self.warm and not self.text_count:
@@ -6351,29 +6623,26 @@ class StepfunWsTtsSession:
         if not pcm:
             return
         device_audio = _tts_audio_for_device(pcm, source_rate=self.source_rate)
-        self.audio_bytes += len(device_audio)
-        if not self.first_audio_abs_ms:
-            self.first_audio_abs_ms = _elapsed_ms(self.started)
-            self.first_audio_event.set()
-        if self._holding:
-            if not self._hold_chunks:
-                self._hold_first_at = time.monotonic()
-            self._hold_chunks.append(device_audio)
-            self._hold_bytes += len(device_audio)
-            if self._hold_ready():
-                await self._release_hold("ready")
-            return
-        await self._send_device_audio(device_audio)
+        await self._dispatch_device_audio(device_audio)
 
     async def _send_device_audio(self, device_audio: bytes) -> None:
-        await send_tts_pcm_stream(
-            self.websocket,
-            self.turn_id,
-            device_audio,
-            stream_id=self.stream_id,
-            is_final=False,
-            timing=self.audio_timing,
-        )
+        if not device_audio:
+            return
+        try:
+            await send_tts_pcm_stream(
+                self.websocket,
+                self.turn_id,
+                device_audio,
+                stream_id=self.stream_id,
+                is_final=False,
+                timing=self.audio_timing,
+            )
+        except (ConnectionClosed, ConnectionResetError, BrokenPipeError):
+            self.device_disconnected = True
+            self.error_detail = self.error_detail or "device_connection_closed"
+            if self._receiver_task is not None and not self._receiver_task.done():
+                self._receiver_task.cancel()
+            return
         self.audio_chunk_count += (len(device_audio) + TTS_CHUNK_BYTES - 1) // TTS_CHUNK_BYTES
 
     def _hold_ready(self) -> bool:
@@ -7088,6 +7357,8 @@ async def stream_dialogue_and_tts_from_bridge(
                     if not result.ok and not sent_any_audio:
                         await send_tts_failure(websocket, stream_turn_id, result, stream_id=1)
                         final_tts_frame_sent = True
+                    ws_done_seen = bool(getattr(stepfun_tts_session, "done_seen", False))
+                    ws_sentence_count = int(getattr(stepfun_tts_session, "sentence_count", 0) or 0)
                     log_gateway(
                         "bridge_stream_tts_sent",
                         turn_id=stream_turn_id,
@@ -7099,9 +7370,23 @@ async def stream_dialogue_and_tts_from_bridge(
                         audio_bytes=result.audio_bytes,
                         audio_chunks=result.audio_chunk_count,
                         **tts_chunk_timing_payload(result),
+                        ok=result.ok,
+                        done_seen=ws_done_seen,
+                        detail=result.detail,
+                        sentence_count=ws_sentence_count,
                         final=True,
                         provider_stream="stepfun_ws_session",
                     )
+                    if not result.ok and result.audio_bytes > 0:
+                        log_gateway(
+                            "bridge_stream_tts_partial_truncation",
+                            turn_id=stream_turn_id,
+                            sent_chars=tts_text_chars,
+                            audio_bytes=result.audio_bytes,
+                            done_seen=ws_done_seen,
+                            sentence_count=ws_sentence_count,
+                            detail=result.detail,
+                        )
                 elif stepfun_tts_task is not None:
                     if not stepfun_tts_task.done():
                         stepfun_tts_task.cancel()
@@ -7853,6 +8138,8 @@ async def stream_dialogue_and_tts_from_bridge(
         streamed_bridge=True,
         tts_provider_stream=tts_provider_stream,
     )
+    tts_partial_failure = any((not item.ok) and item.audio_bytes > 0 for item in tts_results)
+    tts_error_detail = next((item.detail for item in tts_results if not item.ok and item.detail), "")
     log_gateway(
         "turn_audio_timing",
         turn_id=stream_turn_id,
@@ -7887,6 +8174,8 @@ async def stream_dialogue_and_tts_from_bridge(
         **tts_gap_payload,
         tts_total_ms=tts_total_ms,
         tts_chunk_count=tts_chunk_count,
+        tts_partial_failure=tts_partial_failure,
+        tts_error_detail=tts_error_detail,
         response_chars=len(spoken_response),
         preface_ms=preface.first_audio_ms if preface and preface.ok else 0,
         streamed_bridge=True,
@@ -7927,6 +8216,8 @@ async def stream_dialogue_and_tts_from_bridge(
             **tts_gap_payload,
             "tts_total_ms": tts_total_ms,
             "tts_chunk_count": tts_chunk_count,
+            "tts_partial_failure": tts_partial_failure,
+            "tts_error_detail": tts_error_detail,
             "tts_preface_ms": preface.first_audio_ms if preface and preface.ok else 0,
             "streamed_bridge": True,
         },

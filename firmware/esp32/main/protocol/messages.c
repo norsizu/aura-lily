@@ -37,7 +37,9 @@ int msg_scene_to_index(const char *name)
     if (strcmp(name, "daily_shop") == 0) return 7;
     if (strcmp(name, "nearby_walk") == 0 || strcmp(name, "park") == 0) return 8;
     if (strcmp(name, "mall") == 0) return 9;
-    if (strcmp(name, "riverside") == 0 || strcmp(name, "river") == 0) return 10;
+    if (strcmp(name, "riverside") == 0 || strcmp(name, "river") == 0 ||
+        strcmp(name, "riverfront") == 0 ||
+        strcmp(name, "outside.riverfront") == 0) return 10;
     for (int i = 0; i < 11; i++) {
         if (strcmp(name, SCENE_NAMES[i]) == 0) return i;
     }

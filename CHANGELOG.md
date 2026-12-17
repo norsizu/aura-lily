@@ -2,6 +2,25 @@
 
 All notable public-release changes are documented here.
 
+## v0.20.0-public - 2026-12-17
+
+Major firmware and local-gateway feature release aligned with the Waveshare ESP32-S3-RLCD-4.2 `0.15.46` / `0.20.0` milestone.
+
+### Added
+
+- **TF-card Music Player (ESP32-S3-RLCD-4.2)**: Full-screen player with track cursor & playlist selection, MP3/WAV/M4A/AAC decoding, sequential/shuffle/repeat-one modes, animated pixel Aura listening/working sprites, and intuitive single-handed button controls (BOOT short: move cursor, BOOT long: music options sheet, KEY short: play/pause, KEY long: stop & exit).
+- **Game Boy Wi-Fi File Manager**: Built-in HTTP server (`file_server.c` + embedded Game Boy retro web UI `file_manager.html`) with on-screen IP + QR code for wireless TF-card uploads, folder creation, renaming/moving, copying, and deleting without USB mass-storage cables.
+- **Paper & Ink RLCD UI Refresh**: Replaced flat long menus with a 5-item bottom icon Dock (`Store`, `Wardrobe`, `Music`, `Files`, `Settings`), a 2-card Store Hub (`Closet Shop` + `Dessert Cafe`), full-screen 2×3 icon Settings cards, About Author QR page, scheduled Deep Sleep time window (`Settings > Deep Sleep`, wake via hardware button), and 35% default boot speaker volume.
+- **Safe Daily Voice Device Control**: Gateway now handles 17 safe daily voice commands with real device receipts — music playback (`play_music` with folder/song query, `pause_music`, `resume_music`, `stop_music`, `next_music`, `prev_music`, `set_music_mode`, `list_music`, `list_music_folders`, `get_music_status`), volume (`set_volume`, `get_volume`), sleep timeout (`set_sleep_timeout`, `get_sleep_timeout`), `set_language`, `set_scene`, and `ui_control` (open music / Wi-Fi file transfer / close panels). Purchases remain strictly menu-only (`purchase_menu_only` guard blocks accidental coin spending by voice).
+- **Adaptive X-Ray `/trace` UI**: Self-hosted X-Ray dashboard now supports both Paper+Jade Light and Obsidian `#0f0e0d` Dark themes (persisted in `localStorage`), an Obsidian Cinema Fullscreen toggle (`Esc` exits cleanly), aligned stepper geometry, and dual-theme 24-hour river plots while remaining 100% self-contained with zero external network assets.
+
+### Changed
+
+- **Firmware Stability & Power Optimization**: ~30 KB internal SRAM reclaimed during Wi-Fi/WS operation, 20s Wi-Fi PS hysteresis, boot blue-noise audio yield to prevent crackling, ESP-IDF power-management DFS support, and non-blocking SPIFFS resource recovery via `stat()`.
+- **Shortened `play_music` Voice Prompt**: Queued and active music playback receipts now speak concise confirmations (`"马上播放。"` / `"已开始播放<曲名>。"`) without verbose button instructions.
+- **StepFun WS TTS Reader/TX Decoupling**: Upstream WebSocket receiver (`_rx_loop` / `_receive_loop`) and paced device TX (`_tx_loop` / `_device_sender_loop`) run asynchronously with `max_queue=None`, freeing upstream concurrency slots as soon as synthesis completes and avoiding long-form TTS truncation when device playback pacing lags.
+- **Reminder Reschedule Cleanup**: `maybe_schedule_voice_reminder` cancels and removes superseded `reschedule_replace_ids` timers cleanly.
+
 ## v0.19.1-public - 2026-10-27
 
 Server-side release. Firmware and `assets` stay at 0.19.0; no reflash is

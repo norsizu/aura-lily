@@ -21,8 +21,11 @@
 #include "minigame_data.h"
 #include "renderer.h"
 #include "rlcd_driver.h"
+#include "author_qr.h"
 #include "font.h"
+#include "ui_icons.h"
 #include "aura_config.h"
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include <string.h>
@@ -200,6 +203,30 @@ static void gb_corner_marks(uint8_t *gb, int x, int y, int w, int h, uint8_t c)
     gb_vline(gb, x,         y + h - l, l, c);
     gb_hline(gb, x + w - l, y + h - 1, l, c);
     gb_vline(gb, x + w - 1, y + h - l, l, c);
+}
+
+static void gb_utf8(uint8_t *graybuf, int x, int y, const char *text, uint8_t color)
+{
+    if (!graybuf || !text || !*text) return;
+    if (y < 0 || y + 16 > RLCD_HEIGHT) return;
+    font_draw_utf8(graybuf, RLCD_WIDTH, x, y, text, color);
+}
+
+static void gb_ascii(uint8_t *graybuf, int x, int y, const char *text, uint8_t color)
+{
+    if (!graybuf || !text || !*text) return;
+    if (y < 0 || y + 7 > RLCD_HEIGHT) return;
+    font_draw_string(graybuf, RLCD_WIDTH, x, y, text, color);
+}
+
+static inline int gb_utf8_cy(int box_y, int box_h)
+{
+    return box_y + (box_h - 14) / 2;
+}
+
+static inline int gb_ascii_cy(int box_y, int box_h)
+{
+    return box_y + (box_h - 7) / 2;
 }
 
 /* Progress bar: white bg + black border + left-fill */
@@ -892,79 +919,47 @@ void mg_render_frame(void)
     mg_flush();
 }
 
-/* Draw a menu label without allowing a long SSID to cross the panel border. */
-static void mg_draw_menu_label_clipped(uint8_t *graybuf, int x, int y,
-                                       int max_width, const char *label,
-                                       uint8_t color)
-{
-    if (!label || max_width <= 0) return;
-    if (font_utf8_width(label) <= max_width) {
-        font_draw_utf8(graybuf, RLCD_WIDTH, x, y, label, color);
-        return;
-    }
-
-    /* Keep whole UTF-8 code points and reserve room for an ASCII ellipsis. */
-    char clipped[128];
-    size_t out = 0;
-    int used = 0;
-    const int ellipsis_width = 27; /* three 8x16 ASCII glyphs plus gaps */
-    int content_width = max_width > ellipsis_width ? max_width - ellipsis_width : 0;
-    const unsigned char *p = (const unsigned char *)label;
-    while (*p && out + 4 < sizeof(clipped) && used < content_width) {
-        size_t char_len = (*p < 0x80) ? 1 : ((*p & 0xE0) == 0xC0 ? 2 :
-                            ((*p & 0xF0) == 0xE0 ? 3 : 4));
-        int char_width = (*p < 0x80) ? 9 : 17;
-        if (used + char_width > content_width) break;
-        memcpy(clipped + out, p, char_len);
-        out += char_len;
-        used += char_width;
-        p += char_len;
-    }
-    memcpy(clipped + out, "...", 4);
-    font_draw_utf8(graybuf, RLCD_WIDTH, x, y, clipped, color);
-}
-
-/* Dessert effects use two short rows so all four stat axes stay readable. */
-static void mg_draw_effect_lines(uint8_t *graybuf, int x, int y,
-                                 int max_width, const char *effect,
-                                 uint8_t color)
-{
-    if (!effect || !*effect) return;
-    const char *line = effect;
-    for (int row = 0; row < 2 && *line; row++) {
-        const char *end = strchr(line, '\n');
-        size_t len = end ? (size_t)(end - line) : strlen(line);
-        char text[96];
-        if (len >= sizeof(text)) len = sizeof(text) - 1;
-        memcpy(text, line, len);
-        text[len] = '\0';
-        mg_draw_menu_label_clipped(graybuf, x, y + row * 16,
-                                   max_width, text, color);
-        if (!end) break;
-        line = end + 1;
-    }
-}
+static void mg_draw_utf8_clipped(uint8_t *graybuf, int x, int y,
+                                 int max_width, const char *text,
+                                 uint8_t color);
 
 /* ── Main-menu overlay (drawn on the renderer's own graybuf) ─────── */
 void mg_draw_main_menu(uint8_t *graybuf, int sel, bool volume_mode,
                        const char *header, const char *const *opts,
                        int opt_count)
 {
+    if (!graybuf) return;
     const int item_count = opt_count > 0 ? opt_count : (volume_mode ? 3 : 5);
-    /* Submenus include saved SSIDs, so give them room to be identifiable. */
-    /* Keep the main menu fully inside the 400px display while leaving enough
-     * width for "Language" and other ASCII labels without ellipsizing them. */
-    const int bx = volume_mode ? 222 : 270;
-    const int by = volume_mode ? 74 : 48;
-    const int bw = volume_mode ? 172 : 118;
-    const int bh = 24 + item_count * 24 + 8;
+    const int row_step = item_count > 9 ? 20 : (item_count > 8 ? 22 : 24);
+    const int row_h = item_count > 9 ? 18 : (item_count > 8 ? 20 : 22);
+    int bw = 94;
+    if (header && header[0]) {
+        int hw = font_utf8_width(header) + 12;
+        if (hw > bw) bw = hw;
+    }
+    if (opts) {
+        for (int i = 0; i < item_count; i++) {
+            if (opts[i] && opts[i][0]) {
+                int lw = font_utf8_width(opts[i]) + 26;
+                if (lw > bw) bw = lw;
+            }
+        }
+    }
+    if (bw > 170) bw = 170;
+    const int bx = 394 - bw;
+    const int by = volume_mode ? 74 : (item_count > 9 ? 21 : (item_count > 8 ? 24 : 48));
+    const int footer_height = volume_mode ? 0 : 16;
+    const int bh = 24 + item_count * row_step + 6 + footer_height;
 
     /* White box background */
-    for (int y = by; y < by + bh; y++)
-        memset(graybuf + y * RLCD_WIDTH + bx, 255, bw);
+    for (int y = by; y < by + bh; y++) {
+        if (y >= 0 && y < RLCD_HEIGHT)
+            memset(graybuf + y * RLCD_WIDTH + bx, 255, bw);
+    }
 
     /* 2-px black border */
     for (int y = by; y < by + bh; y++) {
+        if (y < 0 || y >= RLCD_HEIGHT) continue;
         for (int x = bx; x < bx + bw; x++) {
             if (y < by + 2 || y >= by + bh - 2 ||
                 x < bx + 2 || x >= bx + bw - 2)
@@ -973,24 +968,578 @@ void mg_draw_main_menu(uint8_t *graybuf, int sel, bool volume_mode,
     }
 
     /* Inverted header. */
-    for (int y = by + 2; y < by + 20; y++)
-        memset(graybuf + y * RLCD_WIDTH + bx + 2, 0, bw - 4);
-    font_draw_utf8(graybuf, RLCD_WIDTH, bx + 4, by + 2,
-                   header ? header : (volume_mode ? "音量设置" : "菜单"), 255);
+    for (int y = by + 2; y < by + 20; y++) {
+        if (y >= 0 && y < RLCD_HEIGHT)
+            memset(graybuf + y * RLCD_WIDTH + bx + 2, 0, bw - 4);
+    }
+    mg_draw_utf8_clipped(graybuf, bx + 4, gb_utf8_cy(by + 2, 18), bw - 8,
+                         header ? header : (volume_mode ? "音量设置" : "菜单"), 255);
     if (sel < 0) sel = 0;
     if (sel >= item_count) sel = item_count - 1;
 
+    const int text_dy = (row_h - 14) / 2;
+    const int arrow_dy = (row_h - 7) / 2;
     for (int i = 0; i < item_count; i++) {
-        int oy = by + 22 + i * 24;
+        int oy = by + 22 + i * row_step;
         const char *label = (opts && opts[i]) ? opts[i] : "";
         if (i == sel) {
-            for (int y = oy; y < oy + 22; y++)
-                memset(graybuf + y * RLCD_WIDTH + bx + 2, 0, bw - 4);
-            font_draw_string(graybuf, RLCD_WIDTH, bx + 6,  oy + 8, ">", 255);
-            mg_draw_menu_label_clipped(graybuf, bx + 18, oy + 3, bw - 24, label, 255);
+            for (int y = oy; y < oy + row_h; y++) {
+                if (y >= 0 && y < RLCD_HEIGHT)
+                    memset(graybuf + y * RLCD_WIDTH + bx + 2, 0, bw - 4);
+            }
+            gb_ascii(graybuf, bx + 6, oy + arrow_dy, ">", 255);
+            mg_draw_utf8_clipped(graybuf, bx + 18, oy + text_dy, bw - 22, label, 255);
         } else {
-            mg_draw_menu_label_clipped(graybuf, bx + 18, oy + 3, bw - 24, label, 0);
+            mg_draw_utf8_clipped(graybuf, bx + 18, oy + text_dy, bw - 22, label, 0);
         }
+    }
+
+    if (!volume_mode) {
+        const int footer_y = by + 22 + item_count * row_step;
+        const esp_app_desc_t *app = esp_app_get_description();
+        char version[34];
+        snprintf(version, sizeof(version), "v%s",
+                 app && app->version[0] ? app->version : "?");
+        if (footer_y >= 0 && footer_y < RLCD_HEIGHT) {
+            for (int x = bx + 8; x < bx + bw - 8; x += 4) {
+                graybuf[footer_y * RLCD_WIDTH + x] = 0;
+            }
+        }
+        gb_ascii(graybuf, bx + 18, footer_y + 4, version, 0);
+    }
+}
+
+static int rrect_dx(int r, int dy)
+{
+    if (r <= 0 || dy <= 0) return 0;
+    if (dy >= r) return r;
+    int dx = 0;
+    while ((dx + 1) * (dx + 1) + dy * dy <= r * r) {
+        dx++;
+    }
+    return r - dx;
+}
+
+static void rrect_row_span(int x, int y, int w, int h, int r, int row, int *x0, int *x1)
+{
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    int inset = 0;
+    if (row < r) {
+        inset = rrect_dx(r, r - row);
+    } else if (row >= h - r) {
+        inset = rrect_dx(r, row - (h - 1 - r));
+    }
+    *x0 = x + inset;
+    *x1 = x + w - inset;
+}
+
+static void gb_fill_rrect(uint8_t *gb, int x, int y, int w, int h, int r, uint8_t c)
+{
+    if (w <= 0 || h <= 0) return;
+    for (int row = 0; row < h; row++) {
+        int py = y + row;
+        if (py < 0 || py >= RLCD_HEIGHT) continue;
+        int x0, x1;
+        rrect_row_span(x, y, w, h, r, row, &x0, &x1);
+        if (x0 < 0) x0 = 0;
+        if (x1 > RLCD_WIDTH) x1 = RLCD_WIDTH;
+        if (x1 > x0) {
+            memset(gb + py * RLCD_WIDTH + x0, c, (size_t)(x1 - x0));
+        }
+    }
+}
+
+static void gb_stroke_rrect(uint8_t *gb, int x, int y, int w, int h, int r,
+                            int thickness, uint8_t c)
+{
+    if (w <= 0 || h <= 0 || thickness <= 0) return;
+    int ir = r - thickness;
+    if (ir < 0) ir = 0;
+    for (int row = 0; row < h; row++) {
+        int py = y + row;
+        if (py < 0 || py >= RLCD_HEIGHT) continue;
+        int ox0, ox1;
+        rrect_row_span(x, y, w, h, r, row, &ox0, &ox1);
+        if (row < thickness || row >= h - thickness) {
+            gb_hline(gb, ox0, py, ox1 - ox0, c);
+        } else {
+            int ix0, ix1;
+            rrect_row_span(x + thickness, y + thickness,
+                           w - thickness * 2, h - thickness * 2,
+                           ir, row - thickness, &ix0, &ix1);
+            if (ix0 > ox0) gb_hline(gb, ox0, py, ix0 - ox0, c);
+            if (ox1 > ix1) gb_hline(gb, ix1, py, ox1 - ix1, c);
+        }
+    }
+}
+
+static void gb_paper_card(uint8_t *gb, int x, int y, int w, int h, int r, bool active)
+{
+    gb_fill_rrect(gb, x, y, w, h, r, 0xFF);
+    gb_stroke_rrect(gb, x, y, w, h, r, active ? 2 : 1, 0x00);
+}
+
+static void gb_fill_paper_bg(uint8_t *gb, int x, int y, int w, int h)
+{
+    gb_fill(gb, x, y, w, h, 0xFF);
+}
+
+static void gb_draw_studio_chrome(uint8_t *gb, const char *title,
+                                  const char *right_badge, const char *footer)
+{
+    gb_fill(gb, 0, 0, RLCD_WIDTH, 24, 0x00);
+    font_draw_string(gb, RLCD_WIDTH, 10, gb_ascii_cy(0, 24), "* AURA", 0xFF);
+    const char *hdr = (title && title[0]) ? title : "Aura";
+    int hw = font_utf8_width(hdr);
+    int hx = (hw > 0 && hw < RLCD_WIDTH - 140) ? (RLCD_WIDTH - hw) / 2 : 164;
+    font_draw_utf8(gb, RLCD_WIDTH, hx, gb_utf8_cy(0, 24), hdr, 0xFF);
+    if (right_badge && right_badge[0]) {
+        int bw = font_utf8_width(right_badge) + 12;
+        int bx = RLCD_WIDTH - 8 - bw;
+        if (bx < 244) {
+            bx = 244;
+            bw = RLCD_WIDTH - 8 - bx;
+        }
+        gb_fill_rrect(gb, bx, 3, bw, 18, 4, 0xFF);
+        int tw = font_utf8_width(right_badge);
+        int tx = (tw > 0 && tw <= bw - 6) ? (bx + (bw - tw) / 2) : (bx + 3);
+        mg_draw_utf8_clipped(gb, tx, gb_utf8_cy(3, 18), bw - 6, right_badge, 0x00);
+    }
+
+    gb_fill(gb, 0, 276, RLCD_WIDTH, 24, 0x00);
+    const char *ft = (footer && footer[0]) ? footer : "右键切换  左键进入  长按返回";
+    int fw = font_utf8_width(ft);
+    int fx = (fw > 0 && fw < RLCD_WIDTH - 16) ? (RLCD_WIDTH - fw) / 2 : 8;
+    mg_draw_utf8_clipped(gb, fx, gb_utf8_cy(276, 24), RLCD_WIDTH - 16, ft, 0xFF);
+}
+
+void mg_draw_bottom_dock(uint8_t *graybuf, int sel,
+                         const char *const *opts, int opt_count,
+                         const char *footer)
+{
+    if (!graybuf) return;
+    static const ui_icon_1bit_t *const s_dock_icons[5] = {
+        &UI_ICON_DOCK_STORE,
+        &UI_ICON_DOCK_WARDROBE,
+        &UI_ICON_DOCK_MUSIC,
+        &UI_ICON_DOCK_FILES,
+        &UI_ICON_DOCK_SETTINGS,
+    };
+
+    const int count = (opt_count > 0 && opt_count <= 5) ? opt_count : 5;
+    if (sel < 0) sel = 0;
+    if (sel >= count) sel = count - 1;
+
+    /* Clean full-width edge-to-edge architectural Dock (y=224..299). */
+    gb_fill(graybuf, 0, 224, RLCD_WIDTH, 2, 0x00);
+    gb_fill(graybuf, 0, 226, RLCD_WIDTH, 50, 0xFF);
+
+    for (int i = 0; i < count; i++) {
+        int x0 = (i * RLCD_WIDTH) / count;
+        int x1 = ((i + 1) * RLCD_WIDTH) / count;
+        int cw = x1 - x0;
+        bool active = (i == sel);
+
+        if (active) {
+            gb_fill_rrect(graybuf, x0 + 3, 228, cw - 6, 46, 6, 0x00);
+        }
+
+        const ui_icon_1bit_t *icon = s_dock_icons[i < 5 ? i : 4];
+        int ix = x0 + (cw - (int)icon->w) / 2;
+        ui_icon_draw(graybuf, RLCD_WIDTH, RLCD_HEIGHT, icon, ix, 231,
+                     active ? 0xFF : 0x00);
+
+        const char *label = (opts && opts[i]) ? opts[i] : "";
+        int lw = font_utf8_width(label);
+        int draw_w = (lw > 0 && lw <= cw - 6) ? lw : (cw - 6);
+        int lx = x0 + (cw - draw_w) / 2;
+        mg_draw_utf8_clipped(graybuf, lx, 257, cw - 6, label,
+                             active ? 0xFF : 0x00);
+    }
+
+    gb_fill(graybuf, 0, 276, RLCD_WIDTH, 24, 0x00);
+    if (footer && footer[0]) {
+        int fw = font_utf8_width(footer);
+        int fx = (fw > 0 && fw <= RLCD_WIDTH - 16) ? ((RLCD_WIDTH - fw) / 2) : 8;
+        mg_draw_utf8_clipped(graybuf, fx, gb_utf8_cy(276, 24),
+                             RLCD_WIDTH - 16, footer, 0xFF);
+    }
+}
+
+void mg_draw_settings_grid(uint8_t *graybuf, int sel,
+                           const char *title, const char *version,
+                           const char *const *titles,
+                           const char *const *values,
+                           int count, const char *footer)
+{
+    if (!graybuf) return;
+    static const ui_icon_1bit_t *const s_settings_icons[6] = {
+        &UI_ICON_SET_VOLUME,
+        &UI_ICON_SET_SLEEP,
+        &UI_ICON_SET_LANGUAGE,
+        &UI_ICON_SET_WIFI,
+        &UI_ICON_SET_UPDATE,
+        &UI_ICON_SET_ABOUT,
+    };
+
+    const int n = (count > 0 && count <= 6) ? count : 6;
+    if (sel < 0) sel = 0;
+    if (sel >= n) sel = n - 1;
+
+    char ver_buf[36];
+    snprintf(ver_buf, sizeof(ver_buf), "v%s",
+             (version && version[0]) ? version : "?");
+    gb_fill_paper_bg(graybuf, 0, 24, RLCD_WIDTH, 252);
+    gb_draw_studio_chrome(graybuf, (title && title[0]) ? title : "设置", ver_buf, footer);
+
+    const int cw = 120, ch = 110, gap_x = 10, gap_y = 10, gx = 10, gy = 34;
+    for (int i = 0; i < n; i++) {
+        int col = i % 3;
+        int row = i / 3;
+        int cx = gx + col * (cw + gap_x);
+        int cy = gy + row * (ch + gap_y);
+        bool active = (i == sel);
+
+        gb_paper_card(graybuf, cx, cy, cw, ch, 8, active);
+
+        const ui_icon_1bit_t *icon = s_settings_icons[i < 6 ? i : 5];
+        int ix = cx + (cw - (int)icon->w) / 2;
+        int iy = cy + 9;
+        ui_icon_draw(graybuf, RLCD_WIDTH, RLCD_HEIGHT, icon, ix, iy, 0x00);
+
+        const char *ct = (titles && titles[i]) ? titles[i] : "";
+        int tw = font_utf8_width(ct);
+        int draw_tw = (tw > 0 && tw <= cw - 12) ? tw : (cw - 12);
+        mg_draw_utf8_clipped(graybuf, cx + (cw - draw_tw) / 2, cy + 49,
+                             cw - 12, ct, 0x00);
+
+        /* Rounded value pill badge */
+        const char *cv = (values && values[i]) ? values[i] : "";
+        int pill_x = cx + 10, pill_y = cy + 74, pill_w = cw - 20, pill_h = 26;
+        if (active) {
+            gb_fill_rrect(graybuf, pill_x, pill_y, pill_w, pill_h, 5, 0x00);
+        } else {
+            gb_stroke_rrect(graybuf, pill_x, pill_y, pill_w, pill_h, 5, 1, 0x00);
+        }
+        int val_w = font_utf8_width(cv);
+        int draw_vw = (val_w > 0 && val_w <= pill_w - 8) ? val_w : (pill_w - 8);
+        mg_draw_utf8_clipped(graybuf, pill_x + (pill_w - draw_vw) / 2,
+                             gb_utf8_cy(pill_y, pill_h),
+                             pill_w - 8, cv, active ? 0xFF : 0x00);
+    }
+}
+
+void mg_draw_store_hub(uint8_t *graybuf, int sel, int coins,
+                       const char *title, const char *currency,
+                       const char *clothes_title, const char *clothes_sub,
+                       const char *dessert_title, const char *dessert_sub,
+                       const char *enter_label, const char *switch_label,
+                       const char *footer)
+{
+    if (!graybuf) return;
+    static const ui_icon_1bit_t *const s_store_icons[2] = {
+        &UI_ICON_HERO_BOUTIQUE,
+        &UI_ICON_HERO_PATISSERIE,
+    };
+
+    if (sel < 0) sel = 0;
+    if (sel > 1) sel = 1;
+
+    char coin_buf[32];
+    snprintf(coin_buf, sizeof(coin_buf), "%d %s", coins,
+             (currency && currency[0]) ? currency : "金币");
+    gb_fill_paper_bg(graybuf, 0, 24, RLCD_WIDTH, 252);
+    gb_draw_studio_chrome(graybuf, (title && title[0]) ? title : "商店", coin_buf, footer);
+
+    const char *titles[2] = {
+        (clothes_title && clothes_title[0]) ? clothes_title : "服装店",
+        (dessert_title && dessert_title[0]) ? dessert_title : "甜品店",
+    };
+    const char *subs[2] = {
+        (clothes_sub && clothes_sub[0]) ? clothes_sub : "",
+        (dessert_sub && dessert_sub[0]) ? dessert_sub : "",
+    };
+    const char *enter_txt = (enter_label && enter_label[0]) ? enter_label : "左键进入";
+    const char *switch_txt = (switch_label && switch_label[0]) ? switch_label : "右键切换";
+
+    const int cw = 180, ch = 222, gap = 16, gx = 12, gy = 38;
+    for (int i = 0; i < 2; i++) {
+        int cx = gx + i * (cw + gap);
+        int cy = gy;
+        bool active = (i == sel);
+
+        gb_paper_card(graybuf, cx, cy, cw, ch, 8, active);
+
+        const ui_icon_1bit_t *icon = s_store_icons[i];
+        int ix = cx + (cw - (int)icon->w) / 2;
+        int iy = cy + 12;
+        ui_icon_draw(graybuf, RLCD_WIDTH, RLCD_HEIGHT, icon, ix, iy, 0x00);
+
+        int tw = font_utf8_width(titles[i]);
+        int draw_tw = (tw > 0 && tw <= cw - 16) ? tw : (cw - 16);
+        mg_draw_utf8_clipped(graybuf, cx + (cw - draw_tw) / 2, cy + 98,
+                             cw - 16, titles[i], 0x00);
+
+        gb_dashed_hline(graybuf, cx + 22, cy + 122, cw - 44, 0x00);
+
+        if (subs[i][0]) {
+            int sw = font_utf8_width(subs[i]);
+            int draw_sw = (sw > 0 && sw <= cw - 16) ? sw : (cw - 16);
+            mg_draw_utf8_clipped(graybuf, cx + (cw - draw_sw) / 2, cy + 132,
+                                 cw - 16, subs[i], 0x00);
+        }
+
+        const int pill_x = cx + 22, pill_y = cy + 174, pill_w = cw - 44, pill_h = 30;
+        if (active) {
+            gb_fill_rrect(graybuf, pill_x, pill_y, pill_w, pill_h, 6, 0x00);
+            int ew = font_utf8_width(enter_txt);
+            int draw_ew = (ew > 0 && ew <= pill_w - 8) ? ew : (pill_w - 8);
+            mg_draw_utf8_clipped(graybuf, pill_x + (pill_w - draw_ew) / 2,
+                                 gb_utf8_cy(pill_y, pill_h), pill_w - 8, enter_txt, 0xFF);
+        } else {
+            gb_stroke_rrect(graybuf, pill_x, pill_y, pill_w, pill_h, 6, 1, 0x00);
+            int sw = font_utf8_width(switch_txt);
+            int draw_sw = (sw > 0 && sw <= pill_w - 8) ? sw : (pill_w - 8);
+            mg_draw_utf8_clipped(graybuf, pill_x + (pill_w - draw_sw) / 2,
+                                 gb_utf8_cy(pill_y, pill_h), pill_w - 8, switch_txt, 0x00);
+        }
+    }
+}
+
+void mg_draw_sleep_panel(uint8_t *graybuf, int sel, const char *title,
+                         const char *deep_title, const char *deep_val,
+                         const char *deep_desc, const char *screen_title,
+                         const char *screen_val, const char *screen_desc,
+                         const char *cycle_label, const char *footer)
+{
+    if (!graybuf) return;
+    if (sel < 0) sel = 0;
+    if (sel > 1) sel = 1;
+
+    gb_fill_paper_bg(graybuf, 0, 24, RLCD_WIDTH, 252);
+    gb_draw_studio_chrome(graybuf, (title && title[0]) ? title : "休眠与息屏",
+                          "POWER", footer);
+
+    static const ui_icon_1bit_t *const s_sleep_icons[2] = {
+        &UI_ICON_HERO_MOON_SLEEP,
+        &UI_ICON_HERO_SCREEN_TIMER,
+    };
+    const char *titles[2] = {
+        (deep_title && deep_title[0]) ? deep_title : "深度休眠",
+        (screen_title && screen_title[0]) ? screen_title : "屏幕休眠",
+    };
+    const char *vals[2] = {
+        (deep_val && deep_val[0]) ? deep_val : "--",
+        (screen_val && screen_val[0]) ? screen_val : "--",
+    };
+    const char *descs[2] = {
+        (deep_desc && deep_desc[0]) ? deep_desc : "",
+        (screen_desc && screen_desc[0]) ? screen_desc : "",
+    };
+    const char *act_txt = (cycle_label && cycle_label[0]) ? cycle_label : "左键切换";
+
+    const int cw = 180, ch = 222, gap = 16, gx = 12, gy = 38;
+    for (int i = 0; i < 2; i++) {
+        int cx = gx + i * (cw + gap);
+        int cy = gy;
+        bool active = (i == sel);
+
+        gb_paper_card(graybuf, cx, cy, cw, ch, 8, active);
+        const ui_icon_1bit_t *icon = s_sleep_icons[i];
+        ui_icon_draw(graybuf, RLCD_WIDTH, RLCD_HEIGHT, icon,
+                     cx + (cw - (int)icon->w) / 2, cy + 10, 0x00);
+
+        int tw = font_utf8_width(titles[i]);
+        int draw_tw = (tw > 0 && tw <= cw - 16) ? tw : (cw - 16);
+        mg_draw_utf8_clipped(graybuf, cx + (cw - draw_tw) / 2, cy + 94,
+                             cw - 16, titles[i], 0x00);
+
+        /* Value pill */
+        const int vx = cx + 16, vy = cy + 120, vw = cw - 32, vh = 30;
+        if (active) {
+            gb_fill_rrect(graybuf, vx, vy, vw, vh, 6, 0x00);
+        } else {
+            gb_stroke_rrect(graybuf, vx, vy, vw, vh, 6, 1, 0x00);
+        }
+        int val_w = font_utf8_width(vals[i]);
+        int draw_vw = (val_w > 0 && val_w <= vw - 8) ? val_w : (vw - 8);
+        mg_draw_utf8_clipped(graybuf, vx + (vw - draw_vw) / 2,
+                             gb_utf8_cy(vy, vh),
+                             vw - 8, vals[i], active ? 0xFF : 0x00);
+
+        if (descs[i][0]) {
+            int dw = font_utf8_width(descs[i]);
+            int draw_dw = (dw > 0 && dw <= cw - 18) ? dw : (cw - 18);
+            mg_draw_utf8_clipped(graybuf, cx + (cw - draw_dw) / 2, cy + 157,
+                                 cw - 18, descs[i], 0x00);
+        }
+
+        const int bx = cx + 26, by = cy + 183, bw = cw - 52, bh = 25;
+        if (active) {
+            gb_stroke_rrect(graybuf, bx, by, bw, bh, 5, 1, 0x00);
+            int aw = font_utf8_width(act_txt);
+            int draw_aw = (aw > 0 && aw <= bw - 8) ? aw : (bw - 8);
+            mg_draw_utf8_clipped(graybuf, bx + (bw - draw_aw) / 2,
+                                 gb_utf8_cy(by, bh),
+                                 bw - 8, act_txt, 0x00);
+        } else {
+            gb_dashed_hline(graybuf, cx + 24, cy + 195, cw - 48, 0x00);
+        }
+    }
+}
+
+void mg_draw_volume_panel(uint8_t *graybuf, int sel, int volume_pct,
+                          const char *title, const char *minus_label,
+                          const char *plus_label, const char *footer)
+{
+    if (!graybuf) return;
+    if (sel < 0) sel = 0;
+    if (sel > 1) sel = 1;
+    if (volume_pct < 0) volume_pct = 0;
+    if (volume_pct > 100) volume_pct = 100;
+
+    char badge[16];
+    snprintf(badge, sizeof(badge), "%d%%", volume_pct);
+    gb_fill_paper_bg(graybuf, 0, 24, RLCD_WIDTH, 252);
+    gb_draw_studio_chrome(graybuf, (title && title[0]) ? title : "音量", badge, footer);
+
+    const int cx = 22, cy = 36, cw = 356, ch = 224;
+    gb_paper_card(graybuf, cx, cy, cw, ch, 10, false);
+
+    /* Left NikoAPI Speaker + Right Numeric Readout */
+    ui_icon_draw(graybuf, RLCD_WIDTH, RLCD_HEIGHT, &UI_ICON_HERO_SPEAKER,
+                 cx + 28, cy + 14, 0x00);
+    char vol_big[16];
+    snprintf(vol_big, sizeof(vol_big), "%d%%", volume_pct);
+    int v1w = font_string_width(vol_big);
+    if (v1w > 0 && v1w <= 48) {
+        uint8_t tmp[48 * 8];
+        memset(tmp, 0xFF, sizeof(tmp));
+        font_draw_string(tmp, 48, 0, 0, vol_big, 0x00);
+        int sx0 = cx + 114 + (cw - 142 - v1w * 4) / 2;
+        int sy0 = cy + 16;
+        for (int r = 0; r < 7; r++) {
+            for (int c = 0; c < v1w; c++) {
+                if (tmp[r * 48 + c] < 128) {
+                    gb_fill(graybuf, sx0 + c * 4, sy0 + r * 4, 4, 4, 0x00);
+                }
+            }
+        }
+    }
+    gb_dashed_hline(graybuf, cx + 114, cy + 52, cw - 142, 0x00);
+    const char *sub = "OUTPUT GAIN";
+    int sub_w = font_string_width(sub);
+    font_draw_string(graybuf, RLCD_WIDTH, cx + 114 + (cw - 142 - sub_w) / 2,
+                     cy + 62, sub, 0x00);
+
+    /* 20-segment Equalizer Bar */
+    const int seg_count = 20;
+    const int seg_w = 12, seg_gap = 3, seg_h = 34;
+    const int total_w = seg_count * seg_w + (seg_count - 1) * seg_gap;
+    const int sx = cx + (cw - total_w) / 2;
+    const int sy = cy + 104;
+    const int lit = (volume_pct + 2) / 5;
+    for (int i = 0; i < seg_count; i++) {
+        int bx = sx + i * (seg_w + seg_gap);
+        if (i < lit) {
+            gb_fill_rrect(graybuf, bx, sy, seg_w, seg_h, 2, 0x00);
+        } else {
+            gb_stroke_rrect(graybuf, bx, sy, seg_w, seg_h, 2, 1, 0x00);
+        }
+    }
+
+    /* 2 Tactile Control Buttons (- / +) */
+    const char *lbls[2] = {
+        (minus_label && minus_label[0]) ? minus_label : "音量 -",
+        (plus_label && plus_label[0]) ? plus_label : "音量 +",
+    };
+    const int btn_w = 148, btn_h = 40, btn_gap = 18;
+    const int btn_x0 = cx + (cw - (btn_w * 2 + btn_gap)) / 2;
+    const int btn_y = cy + 160;
+    for (int i = 0; i < 2; i++) {
+        int bx = btn_x0 + i * (btn_w + btn_gap);
+        bool active = (i == sel);
+        uint8_t fg = active ? 0xFF : 0x00;
+        if (active) {
+            gb_fill_rrect(graybuf, bx, btn_y, btn_w, btn_h, 6, 0x00);
+        } else {
+            gb_fill_rrect(graybuf, bx, btn_y, btn_w, btn_h, 6, 0xFF);
+            gb_stroke_rrect(graybuf, bx, btn_y, btn_w, btn_h, 6, 1, 0x00);
+        }
+        int lw = font_utf8_width(lbls[i]);
+        int draw_lw = (lw > 0 && lw <= btn_w - 16) ? lw : (btn_w - 16);
+        mg_draw_utf8_clipped(graybuf, bx + (btn_w - draw_lw) / 2,
+                             gb_utf8_cy(btn_y, btn_h),
+                             btn_w - 16, lbls[i], fg);
+    }
+}
+
+void mg_draw_sheet_menu(uint8_t *graybuf, int sel, const char *title,
+                        const char *badge, const char *const *opts,
+                        int count, const char *footer)
+{
+    if (!graybuf) return;
+    int n = count > 0 ? count : 0;
+    if (n == 0) {
+        gb_fill_paper_bg(graybuf, 0, 24, RLCD_WIDTH, 252);
+        gb_draw_studio_chrome(graybuf, title, badge, footer);
+        return;
+    }
+    if (sel < 0) sel = 0;
+    if (sel >= n) sel = n - 1;
+
+    char pos_badge[24];
+    if (badge && badge[0]) {
+        snprintf(pos_badge, sizeof(pos_badge), "%.20s", badge);
+    } else {
+        snprintf(pos_badge, sizeof(pos_badge), "%d/%d", sel + 1, n);
+    }
+    gb_fill_paper_bg(graybuf, 0, 24, RLCD_WIDTH, 252);
+    gb_draw_studio_chrome(graybuf, title, pos_badge, footer);
+
+    const int cx = 20, cy = 36, cw = 360, ch = 226;
+    gb_paper_card(graybuf, cx, cy, cw, ch, 8, false);
+
+    const int max_vis = 7;
+    int win_start = 0;
+    if (n > max_vis) {
+        win_start = sel - max_vis / 2;
+        if (win_start < 0) win_start = 0;
+        if (win_start + max_vis > n) win_start = n - max_vis;
+    }
+    int vis_count = (n - win_start < max_vis) ? (n - win_start) : max_vis;
+    bool has_scroll = (n > max_vis);
+    const int rx = cx + 10;
+    const int rw = has_scroll ? (cw - 28) : (cw - 20);
+    const int ry0 = cy + 10;
+    const int row_step = 29;
+    const int row_h = 26;
+
+    for (int r = 0; r < vis_count; r++) {
+        int idx = win_start + r;
+        int ry = ry0 + r * row_step;
+        bool active = (idx == sel);
+        uint8_t fg = active ? 0xFF : 0x00;
+        const char *lbl = (opts && opts[idx]) ? opts[idx] : "";
+
+        if (active) {
+            gb_fill_rrect(graybuf, rx, ry, rw, row_h, 5, 0x00);
+            gb_ascii(graybuf, rx + 8, gb_ascii_cy(ry, row_h), ">", 0xFF);
+            gb_ascii(graybuf, rx + rw - 16, gb_ascii_cy(ry, row_h), "<", 0xFF);
+        } else if (r + 1 < vis_count) {
+            gb_dashed_hline(graybuf, rx + 8, ry + row_h + 1, rw - 16, 0x00);
+        }
+        mg_draw_utf8_clipped(graybuf, rx + 22, gb_utf8_cy(ry, row_h), rw - 44, lbl, fg);
+    }
+
+    if (has_scroll) {
+        int sb_x = cx + cw - 13, sb_y = ry0 + 2, sb_h = ch - 24;
+        gb_stroke_rrect(graybuf, sb_x, sb_y, 5, sb_h, 2, 1, 0x00);
+        int th = (sb_h - 2) * max_vis / n;
+        if (th < 14) th = 14;
+        int ty = sb_y + 1 + (sb_h - 2 - th) * win_start / (n - max_vis);
+        gb_fill_rrect(graybuf, sb_x + 1, ty, 3, th, 1, 0x00);
     }
 }
 
@@ -1010,7 +1559,8 @@ void mg_draw_shop_panel(uint8_t *graybuf, int sel, int coins, bool owned,
                         const char *not_owned_status, const char *balance_label,
                         const char *after_buy_label, const char *short_label,
                         const char *not_enough_label, const char *wear_label,
-                        const char *buy_label, const char *footer)
+                        const char *buy_label, bool pending,
+                        const char *pending_label, const char *footer)
 {
     for (int y = 0; y < RLCD_HEIGHT; y++)
         memset(graybuf + y * RLCD_WIDTH, 0xFE, RLCD_WIDTH);
@@ -1022,11 +1572,11 @@ void mg_draw_shop_panel(uint8_t *graybuf, int sel, int coins, bool owned,
 
     /* Top status bar. */
     gb_fill(graybuf, 0, 0, RLCD_WIDTH, 24, 0x00);
-    font_draw_string(graybuf, RLCD_WIDTH, 8, 8, "* Aura", 0xFF);
-    font_draw_utf8(graybuf, RLCD_WIDTH, 164, 4, title ? title : "服装商店", 0xFF);
+    font_draw_string(graybuf, RLCD_WIDTH, 8, gb_ascii_cy(0, 24), "* Aura", 0xFF);
+    font_draw_utf8(graybuf, RLCD_WIDTH, 164, gb_utf8_cy(0, 24), title ? title : "服装商店", 0xFF);
     char coin_buf[24];
-    snprintf(coin_buf, sizeof(coin_buf), "%d %s", coins, currency ? currency : "豆");
-    font_draw_utf8(graybuf, RLCD_WIDTH, 318, 4, coin_buf, 0xFF);
+    snprintf(coin_buf, sizeof(coin_buf), "%d %s", coins, currency ? currency : "金币");
+    font_draw_utf8(graybuf, RLCD_WIDTH, 318, gb_utf8_cy(0, 24), coin_buf, 0xFF);
     gb_hline(graybuf, 0, 25, RLCD_WIDTH, 0x00);
 
     /* Left preview room. Character is drawn by caller after this panel. */
@@ -1044,17 +1594,18 @@ void mg_draw_shop_panel(uint8_t *graybuf, int sel, int coins, bool owned,
     gb_fill(graybuf, cx + 1, cy + 1, cw - 2, 27, 0x00);
     char page_buf[24];
     snprintf(page_buf, sizeof(page_buf), "%d/6", sel + 1);
-    font_draw_utf8(graybuf, RLCD_WIDTH, cx + 10, cy + 5,
+    font_draw_utf8(graybuf, RLCD_WIDTH, cx + 10, gb_utf8_cy(cy + 1, 27),
                    owned ? (owned_label ? owned_label : "已拥有") : (new_label ? new_label : "新品推荐"),
                    0xFF);
-    font_draw_string(graybuf, RLCD_WIDTH, cx + 147, cy + 10, page_buf, 0xFF);
+    font_draw_string(graybuf, RLCD_WIDTH, cx + cw - 10 - font_string_width(page_buf),
+                     gb_ascii_cy(cy + 1, 27), page_buf, 0xFF);
 
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 16, cy + 46, name, 0x00);
     gb_dashed_hline(graybuf, cx + 14, cy + 70, cw - 28, 0x00);
 
     char price_buf[32];
     snprintf(price_buf, sizeof(price_buf), "%s      %d %s",
-             price_label ? price_label : "价格", price, currency ? currency : "豆");
+             price_label ? price_label : "价格", price, currency ? currency : "金币");
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 14, cy + 84, price_buf, 0x00);
 
     char tag_buf[32];
@@ -1072,32 +1623,94 @@ void mg_draw_shop_panel(uint8_t *graybuf, int sel, int coins, bool owned,
     char balance_buf[40];
     if (owned) {
         snprintf(balance_buf, sizeof(balance_buf), "%s      %d %s",
-                 balance_label ? balance_label : "余额", coins, currency ? currency : "豆");
+                 balance_label ? balance_label : "余额", coins, currency ? currency : "金币");
     } else if (coins >= price) {
         snprintf(balance_buf, sizeof(balance_buf), "%s    %d %s",
-                 after_buy_label ? after_buy_label : "购买后", coins - price, currency ? currency : "豆");
+                 after_buy_label ? after_buy_label : "购买后", coins - price, currency ? currency : "金币");
     } else {
         snprintf(balance_buf, sizeof(balance_buf), "%s      %d %s",
-                 short_label ? short_label : "还差", price - coins, currency ? currency : "豆");
+                 short_label ? short_label : "还差", price - coins, currency ? currency : "金币");
     }
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 14, cy + 168, balance_buf, 0x00);
 
-    if (!owned && coins < price) {
-        gb_stroke(graybuf, cx + 12, cy + 194, cw - 24, 28, 0x00);
-        font_draw_utf8(graybuf, RLCD_WIDTH, cx + 34, cy + 200,
-                       not_enough_label ? not_enough_label : "豆豆不够", 0x00);
+    const int btn_x = cx + 12, btn_y = cy + 194, btn_w = cw - 24, btn_h = 28;
+    const char *btn_txt = NULL;
+    bool btn_filled = false;
+    if (!owned && pending) {
+        /* Waiting for the server receipt: no second purchase is possible. */
+        btn_txt = pending_label ? pending_label : "结算中...";
+    } else if (!owned && coins < price) {
+        btn_txt = not_enough_label ? not_enough_label : "金币不足";
     } else {
-        gb_fill(graybuf, cx + 12, cy + 194, cw - 24, 28, 0x00);
-        font_draw_utf8(graybuf, RLCD_WIDTH, cx + 44, cy + 200,
-                       owned ? (wear_label ? wear_label : "左键穿上") : (buy_label ? buy_label : "左键购买"),
-                       0xFF);
+        btn_filled = true;
+        btn_txt = owned ? (wear_label ? wear_label : "左键穿上") : (buy_label ? buy_label : "左键购买");
     }
+    if (btn_filled) {
+        gb_fill(graybuf, btn_x, btn_y, btn_w, btn_h, 0x00);
+    } else {
+        gb_stroke(graybuf, btn_x, btn_y, btn_w, btn_h, 0x00);
+    }
+    int btw = font_utf8_width(btn_txt);
+    int btx = (btw > 0 && btw <= btn_w - 8) ? (btn_x + (btn_w - btw) / 2) : (btn_x + 4);
+    mg_draw_utf8_clipped(graybuf, btx, gb_utf8_cy(btn_y, btn_h),
+                         btn_w - 8, btn_txt, btn_filled ? 0xFF : 0x00);
 
     gb_fill(graybuf, 0, 280, RLCD_WIDTH, 20, 0x00);
-    font_draw_utf8(graybuf, RLCD_WIDTH, 8, 284,
+    font_draw_utf8(graybuf, RLCD_WIDTH, 8, gb_utf8_cy(280, 20),
                    footer ? footer : "右键翻页  左键确认  左键长按退出", 0xFF);
 }
 
+/* Keep dessert text inside the narrow detail card. */
+static void mg_draw_utf8_clipped(uint8_t *graybuf, int x, int y,
+                                 int max_width, const char *text,
+                                 uint8_t color)
+{
+    if (!graybuf || !text || max_width <= 0) return;
+    if (y < 0 || y + 16 > RLCD_HEIGHT) return;
+    if (font_utf8_width(text) <= max_width) {
+        font_draw_utf8(graybuf, RLCD_WIDTH, x, y, text, color);
+        return;
+    }
+    char clipped[96];
+    size_t out = 0;
+    int used = 0;
+    const int ellipsis_width = 27;
+    int content_width = max_width > ellipsis_width ? max_width - ellipsis_width : 0;
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p && out + 4 < sizeof(clipped) && used < content_width) {
+        size_t char_len = (*p < 0x80) ? 1 : ((*p & 0xE0) == 0xC0 ? 2 :
+                            ((*p & 0xF0) == 0xE0 ? 3 : 4));
+        int char_width = (*p < 0x80) ? 9 : 17;
+        if (used + char_width > content_width) break;
+        memcpy(clipped + out, p, char_len);
+        out += char_len;
+        used += char_width;
+        p += char_len;
+    }
+    memcpy(clipped + out, "...", 4);
+    font_draw_utf8(graybuf, RLCD_WIDTH, x, y, clipped, color);
+}
+
+static void mg_draw_effect_lines(uint8_t *graybuf, int x, int y,
+                                 int max_width, const char *effect,
+                                 uint8_t color)
+{
+    if (!effect || !*effect) return;
+    const char *line = effect;
+    for (int row = 0; row < 2 && *line; row++) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char text[96];
+        if (len >= sizeof(text)) len = sizeof(text) - 1;
+        memcpy(text, line, len);
+        text[len] = '\0';
+        mg_draw_utf8_clipped(graybuf, x, y + row * 16, max_width, text, color);
+        if (!end) break;
+        line = end + 1;
+    }
+}
+
+/* ── 甜品店：即时状态加成，不占用世界模型日程槽位 ─────────────── */
 void mg_draw_dessert_panel(uint8_t *graybuf, int sel, int item_count, int coins,
                            const char *name, int price, const char *effect,
                            const char *title, const char *currency,
@@ -1108,6 +1721,7 @@ void mg_draw_dessert_panel(uint8_t *graybuf, int sel, int item_count, int coins,
 {
     for (int y = 0; y < RLCD_HEIGHT; y++)
         memset(graybuf + y * RLCD_WIDTH, 0xFE, RLCD_WIDTH);
+
     if (item_count < 1) item_count = 1;
     if (sel < 0) sel = 0;
     if (sel >= item_count) sel = item_count - 1;
@@ -1115,20 +1729,21 @@ void mg_draw_dessert_panel(uint8_t *graybuf, int sel, int item_count, int coins,
     if (!effect) effect = "-";
 
     gb_fill(graybuf, 0, 0, RLCD_WIDTH, 24, 0x00);
-    font_draw_string(graybuf, RLCD_WIDTH, 8, 8, "* Aura", 0xFF);
-    font_draw_utf8(graybuf, RLCD_WIDTH, 160, 4, title ? title : "甜品店", 0xFF);
+    font_draw_string(graybuf, RLCD_WIDTH, 8, gb_ascii_cy(0, 24), "* Aura", 0xFF);
+    font_draw_utf8(graybuf, RLCD_WIDTH, 160, gb_utf8_cy(0, 24), title ? title : "甜品店", 0xFF);
     char coin_buf[24];
-    snprintf(coin_buf, sizeof(coin_buf), "%d %s", coins, currency ? currency : "豆");
-    font_draw_utf8(graybuf, RLCD_WIDTH, 318, 4, coin_buf, 0xFF);
+    snprintf(coin_buf, sizeof(coin_buf), "%d %s", coins, currency ? currency : "金币");
+    font_draw_utf8(graybuf, RLCD_WIDTH, 318, gb_utf8_cy(0, 24), coin_buf, 0xFF);
     gb_hline(graybuf, 0, 25, RLCD_WIDTH, 0x00);
 
     const int px = 4, py = 30, pw = 198, ph = 244;
     gb_stroke(graybuf, px, py, pw, ph, 0x00);
     gb_stroke(graybuf, px + 3, py + 3, pw - 6, ph - 6, 0x00);
     gb_corner_marks(graybuf, px + 8, py + 8, pw - 16, ph - 16, 0x00);
-    /* Effects are already listed in the detail column. Keep this card for
-     * the selected dessert only instead of repeating decorative copy. */
-    draw_dessert_asset(graybuf, sel, px + 20, py + 18, pw - 40, ph - 36);
+    draw_dessert_asset(graybuf, sel, px + 34, py + 16, pw - 68, 136);
+    font_draw_utf8(graybuf, RLCD_WIDTH, 62, 192, "SWEET", 0x00);
+    font_draw_utf8(graybuf, RLCD_WIDTH, 50, 212, "+ mood", 0x00);
+    font_draw_utf8(graybuf, RLCD_WIDTH, 44, 232, "- stress", 0x00);
     font_draw_string(graybuf, RLCD_WIDTH, 202, 145, ">", 0x00);
 
     const int cx = 210, cy = 36, cw = 184, ch = 234;
@@ -1137,38 +1752,42 @@ void mg_draw_dessert_panel(uint8_t *graybuf, int sel, int item_count, int coins,
     gb_fill(graybuf, cx + 1, cy + 1, cw - 2, 27, 0x00);
     char page_buf[24];
     snprintf(page_buf, sizeof(page_buf), "%d/%d", sel + 1, item_count);
-    font_draw_utf8(graybuf, RLCD_WIDTH, cx + 10, cy + 5, "MENU", 0xFF);
-    font_draw_string(graybuf, RLCD_WIDTH, cx + 147, cy + 10, page_buf, 0xFF);
-    mg_draw_menu_label_clipped(graybuf, cx + 14, cy + 46, cw - 28, name, 0x00);
+    font_draw_utf8(graybuf, RLCD_WIDTH, cx + 10, gb_utf8_cy(cy + 1, 27), "MENU", 0xFF);
+    font_draw_string(graybuf, RLCD_WIDTH, cx + cw - 10 - font_string_width(page_buf),
+                     gb_ascii_cy(cy + 1, 27), page_buf, 0xFF);
+
+    mg_draw_utf8_clipped(graybuf, cx + 14, cy + 46, cw - 28, name, 0x00);
     gb_dashed_hline(graybuf, cx + 14, cy + 70, cw - 28, 0x00);
     char price_buf[32];
     snprintf(price_buf, sizeof(price_buf), "%s  %d %s",
-             price_label ? price_label : "价格", price, currency ? currency : "豆");
+             price_label ? price_label : "价格", price, currency ? currency : "金币");
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 14, cy + 84, price_buf, 0x00);
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 14, cy + 112,
                    effect_label ? effect_label : "效果", 0x00);
-    mg_draw_effect_lines(graybuf, cx + 14, cy + 128, cw - 28,
-                         effect, 0x00);
+    mg_draw_effect_lines(graybuf, cx + 14, cy + 128, cw - 28, effect, 0x00);
     gb_dashed_hline(graybuf, cx + 14, cy + 162, cw - 28, 0x00);
     char balance_buf[40];
     snprintf(balance_buf, sizeof(balance_buf), "%s  %d %s",
-             balance_label ? balance_label : "余额", coins, currency ? currency : "豆");
+             balance_label ? balance_label : "余额", coins, currency ? currency : "金币");
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 14, cy + 168, balance_buf, 0x00);
-    if (pending) {
-        gb_stroke(graybuf, cx + 12, cy + 194, cw - 24, 28, 0x00);
-        font_draw_utf8(graybuf, RLCD_WIDTH, cx + 34, cy + 200,
-                       pending_label ? pending_label : "处理中...", 0x00);
-    } else if (coins < price) {
-        gb_stroke(graybuf, cx + 12, cy + 194, cw - 24, 28, 0x00);
-        font_draw_utf8(graybuf, RLCD_WIDTH, cx + 26, cy + 200,
-                       not_enough_label ? not_enough_label : "豆豆不够", 0x00);
+
+    bool enough = coins >= price && !pending;
+    const int btn_x = cx + 12, btn_y = cy + 194, btn_w = cw - 24, btn_h = 28;
+    const char *btn_txt = pending ? (pending_label ? pending_label : "处理中...")
+                        : (!enough ? (not_enough_label ? not_enough_label : "金币不足")
+                                   : (buy_label ? buy_label : "购买"));
+    if (enough) {
+        gb_fill(graybuf, btn_x, btn_y, btn_w, btn_h, 0x00);
     } else {
-        gb_fill(graybuf, cx + 12, cy + 194, cw - 24, 28, 0x00);
-        font_draw_utf8(graybuf, RLCD_WIDTH, cx + 44, cy + 200,
-                       buy_label ? buy_label : "购买", 0xFF);
+        gb_stroke(graybuf, btn_x, btn_y, btn_w, btn_h, 0x00);
     }
+    int btw = font_utf8_width(btn_txt);
+    int btx = (btw > 0 && btw <= btn_w - 8) ? (btn_x + (btn_w - btw) / 2) : (btn_x + 4);
+    mg_draw_utf8_clipped(graybuf, btx, gb_utf8_cy(btn_y, btn_h),
+                         btn_w - 8, btn_txt, enough ? 0xFF : 0x00);
+
     gb_fill(graybuf, 0, 280, RLCD_WIDTH, 20, 0x00);
-    font_draw_utf8(graybuf, RLCD_WIDTH, 8, 284,
+    font_draw_utf8(graybuf, RLCD_WIDTH, 8, gb_utf8_cy(280, 20),
                    footer ? footer : "右键翻页  左键购买  长按返回", 0xFF);
 }
 
@@ -1190,11 +1809,11 @@ void mg_draw_wardrobe_panel(uint8_t *graybuf, int outfit_idx,
     if (page >= page_count) page = page_count - 1;
 
     gb_fill(graybuf, 0, 0, RLCD_WIDTH, 24, 0x00);
-    font_draw_string(graybuf, RLCD_WIDTH, 8, 8, "* Aura", 0xFF);
-    font_draw_utf8(graybuf, RLCD_WIDTH, 164, 4, title ? title : "我的衣柜", 0xFF);
+    font_draw_string(graybuf, RLCD_WIDTH, 8, gb_ascii_cy(0, 24), "* Aura", 0xFF);
+    font_draw_utf8(graybuf, RLCD_WIDTH, 164, gb_utf8_cy(0, 24), title ? title : "我的衣柜", 0xFF);
     char page_buf[24];
     snprintf(page_buf, sizeof(page_buf), "%d/%d", page + 1, page_count);
-    font_draw_string(graybuf, RLCD_WIDTH, 338, 10, page_buf, 0xFF);
+    font_draw_string(graybuf, RLCD_WIDTH, 338, gb_ascii_cy(0, 24), page_buf, 0xFF);
     gb_hline(graybuf, 0, 25, RLCD_WIDTH, 0x00);
 
     const int px = 4, py = 30, pw = 198, ph = 244;
@@ -1207,9 +1826,10 @@ void mg_draw_wardrobe_panel(uint8_t *graybuf, int outfit_idx,
     gb_stroke(graybuf, cx, cy, cw, ch, 0x00);
     gb_corner_marks(graybuf, cx + 4, cy + 4, cw - 8, ch - 8, 0x00);
     gb_fill(graybuf, cx + 1, cy + 1, cw - 2, 27, 0x00);
-    font_draw_utf8(graybuf, RLCD_WIDTH, cx + 10, cy + 5,
+    font_draw_utf8(graybuf, RLCD_WIDTH, cx + 10, gb_utf8_cy(cy + 1, 27),
                    owned_label ? owned_label : "已拥有", 0xFF);
-    font_draw_string(graybuf, RLCD_WIDTH, cx + 147, cy + 10, page_buf, 0xFF);
+    font_draw_string(graybuf, RLCD_WIDTH, cx + cw - 10 - font_string_width(page_buf),
+                     gb_ascii_cy(cy + 1, 27), page_buf, 0xFF);
 
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 16, cy + 48, name, 0x00);
     gb_dashed_hline(graybuf, cx + 14, cy + 74, cw - 28, 0x00);
@@ -1226,11 +1846,159 @@ void mg_draw_wardrobe_panel(uint8_t *graybuf, int outfit_idx,
     font_draw_utf8(graybuf, RLCD_WIDTH, cx + 82, cy + 152,
                    wardrobe_label ? wardrobe_label : "衣柜", 0x00);
     gb_dashed_hline(graybuf, cx + 14, cy + 176, cw - 28, 0x00);
-    gb_fill(graybuf, cx + 12, cy + 202, cw - 24, 28, 0x00);
-    font_draw_utf8(graybuf, RLCD_WIDTH, cx + 44, cy + 208,
-                   wear_label ? wear_label : "左键穿上", 0xFF);
+    const int w_btn_x = cx + 12, w_btn_y = cy + 194, w_btn_w = cw - 24, w_btn_h = 28;
+    const char *w_btn_txt = wear_label ? wear_label : "左键穿上";
+    gb_fill(graybuf, w_btn_x, w_btn_y, w_btn_w, w_btn_h, 0x00);
+    int wtw = font_utf8_width(w_btn_txt);
+    int wtx = (wtw > 0 && wtw <= w_btn_w - 8) ? (w_btn_x + (w_btn_w - wtw) / 2) : (w_btn_x + 4);
+    mg_draw_utf8_clipped(graybuf, wtx, gb_utf8_cy(w_btn_y, w_btn_h), w_btn_w - 8, w_btn_txt, 0xFF);
 
     gb_fill(graybuf, 0, 280, RLCD_WIDTH, 20, 0x00);
-    font_draw_utf8(graybuf, RLCD_WIDTH, 8, 284,
+    font_draw_utf8(graybuf, RLCD_WIDTH, 8, gb_utf8_cy(280, 20),
                    footer ? footer : "右键换衣  左键穿上  左键长按返回", 0xFF);
+}
+
+static int mg_draw_utf8_wrapped(uint8_t *graybuf, int x, int y,
+                                int max_width, int line_step, int max_lines,
+                                const char *text, uint8_t color)
+{
+    if (!graybuf || !text || !*text || max_width <= 0 || max_lines <= 0) return 0;
+    const char *p = text;
+    int lines = 0;
+    while (*p && lines < max_lines) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+
+        const char *scan = p;
+        const char *best_end = p;
+        const char *last_break = NULL;
+        int used = 0;
+
+        while (*scan) {
+            const unsigned char ch = (unsigned char)*scan;
+            size_t char_len = (ch < 0x80) ? 1 : ((ch & 0xE0) == 0xC0 ? 2 :
+                                ((ch & 0xF0) == 0xE0 ? 3 : 4));
+            int cw = (ch < 0x80) ? 9 : 17;
+            int next_used = used == 0 ? (cw - 1) : (used + 1 + (cw - 1));
+            if (next_used > max_width) break;
+            used = next_used;
+            scan += char_len;
+            best_end = scan;
+            if (ch == ' ' || ch == '|') {
+                last_break = scan;
+            }
+        }
+
+        if (best_end == p) {
+            const unsigned char ch = (unsigned char)*p;
+            size_t char_len = (ch < 0x80) ? 1 : ((ch & 0xE0) == 0xC0 ? 2 :
+                                ((ch & 0xF0) == 0xE0 ? 3 : 4));
+            best_end = p + char_len;
+        } else if (*best_end != '\0' && last_break && last_break > p) {
+            best_end = last_break;
+        }
+
+        char line[96];
+        size_t len = (size_t)(best_end - p);
+        while (len > 0 && p[len - 1] == ' ') len--;
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+
+        gb_utf8(graybuf, x, y + lines * line_step, line, color);
+        lines++;
+        p = best_end;
+    }
+    return lines;
+}
+
+void mg_draw_about_page(uint8_t *graybuf, const char *version, const char *footer)
+{
+    if (!graybuf) return;
+
+    /* Pure 0xFF white background avoids ordered-dither speckle on 1-bit QR. */
+    gb_fill(graybuf, 0, 0, RLCD_WIDTH, RLCD_HEIGHT, 0xFF);
+
+    const int lx = 6, ly = 10, lw = 191, lh = 262;
+    gb_stroke(graybuf, lx, ly, lw, lh, 0x00);
+    gb_corner_marks(graybuf, lx + 4, ly + 4, lw - 8, lh - 8, 0x00);
+
+    const int qr_scale = 5;
+    const int qr_modules = AUTHOR_QR_SIZE + 2 * AUTHOR_QR_QUIET_ZONE; /* 37 -> 185px */
+    const int qr_px = qr_modules * qr_scale;
+    const int qr_x = lx + (lw - qr_px) / 2;
+    const int qr_y = ly + (lh - qr_px) / 2;
+    for (int my = 0; my < qr_modules; my++) {
+        for (int mx = 0; mx < qr_modules; mx++) {
+            uint8_t c = author_qr_get(mx - 4, my - 4) ? 0x00 : 0xFF;
+            gb_fill(graybuf, qr_x + mx * qr_scale, qr_y + my * qr_scale,
+                    qr_scale, qr_scale, c);
+        }
+    }
+
+    const int rx = 201, ry = 10, rw = 193, rh = 262;
+    const int tx = rx + 8;
+    const int max_w = rw - 16;
+    gb_stroke(graybuf, rx, ry, rw, rh, 0x00);
+    gb_corner_marks(graybuf, rx + 4, ry + 4, rw - 8, rh - 8, 0x00);
+    gb_fill(graybuf, rx + 1, ry + 1, rw - 2, 27, 0x00);
+    gb_utf8(graybuf, rx + 10, gb_utf8_cy(ry + 1, 27), "关于作者", 0xFF);
+
+    char ver_buf[48];
+    snprintf(ver_buf, sizeof(ver_buf), "Aura RLCD v%s", version ? version : "");
+    gb_ascii(graybuf, tx, ry + 42, ver_buf, 0x00);
+    gb_dashed_hline(graybuf, tx, ry + 60, max_w, 0x00);
+
+    mg_draw_utf8_wrapped(graybuf, tx, ry + 76, max_w, 19, 2,
+                         "小红书号：南闲 | 造物日记", 0x00);
+    mg_draw_utf8_wrapped(graybuf, tx, ry + 132, max_w, 19, 2,
+                         "用 AI 把想法做成能玩的作品", 0x00);
+    gb_dashed_hline(graybuf, tx, ry + 184, max_w, 0x00);
+
+    mg_draw_utf8_wrapped(graybuf, tx, ry + 202, max_w, 19, 2,
+                         "扫码交流 · 意见反馈", 0x00);
+
+    const char *foot_text = (footer && footer[0]) ? footer : "KEY/BOOT 返回";
+    gb_fill(graybuf, 0, 278, RLCD_WIDTH, 22, 0x00);
+    int fw = font_utf8_width(foot_text);
+    int fx = (fw > 0 && fw < RLCD_WIDTH - 16) ? (RLCD_WIDTH - fw) / 2 : 8;
+    mg_draw_utf8_clipped(graybuf, fx, gb_utf8_cy(278, 22), RLCD_WIDTH - 16, foot_text, 0xFF);
+}
+
+void mg_draw_onboarding_card(uint8_t *graybuf, const char *title,
+                             const char *line1, const char *line2,
+                             const char *line3, const char *footer)
+{
+    if (!graybuf) return;
+
+    const int cx = 20;
+    const int cy = 28;
+    const int cw = 360;
+    const int ch = 156;
+    const int pad_x = 14;
+    const int max_w = cw - pad_x * 2;
+
+    /* Clean flat 1-bit card body between status bar and dialogue. */
+    gb_fill(graybuf, cx, cy, cw, ch, 0xFF);
+
+    gb_stroke(graybuf, cx, cy, cw, ch, 0x00);
+    gb_stroke(graybuf, cx + 1, cy + 1, cw - 2, ch - 2, 0x00);
+    gb_corner_marks(graybuf, cx + 5, cy + 5, cw - 10, ch - 10, 0x00);
+
+    gb_fill(graybuf, cx + 2, cy + 2, cw - 4, 28, 0x00);
+    mg_draw_utf8_clipped(graybuf, cx + pad_x, gb_utf8_cy(cy + 2, 28), max_w,
+                         (title && title[0]) ? title : "Aura 引导", 0xFF);
+
+    const char *lines[3] = {line1, line2, line3};
+    for (int i = 0; i < 3; i++) {
+        if (lines[i] && lines[i][0]) {
+            mg_draw_utf8_clipped(graybuf, cx + pad_x, cy + 40 + i * 26,
+                                 max_w, lines[i], 0x00);
+        }
+    }
+
+    gb_dashed_hline(graybuf, cx + pad_x, cy + 120, max_w, 0x00);
+    if (footer && footer[0]) {
+        mg_draw_utf8_clipped(graybuf, cx + pad_x, cy + 129, max_w, footer, 0x00);
+    }
 }

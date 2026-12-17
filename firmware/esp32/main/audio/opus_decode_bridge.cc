@@ -1,35 +1,101 @@
 #include "opus_decode_bridge.h"
 
-#include <vector>
+#include <limits.h>
+#include <stdlib.h>
 
-#include "opus_decoder.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "opus.h"
+
+static const char *TAG = "opus_decode_bridge";
 
 struct aura_opus_decoder {
-    OpusDecoderWrapper *impl;
-    std::vector<uint8_t> opus_scratch;
-    std::vector<int16_t> pcm_scratch;
+    OpusDecoder *dec;
+    SemaphoreHandle_t mutex;
+    int sample_rate;
+    int channels;
+    int pcm_capacity_per_ch;
+    int16_t pcm_scratch[];
 };
 
 aura_opus_decoder_t *aura_opus_decoder_create(int sample_rate, int channels, int duration_ms)
 {
-    auto *decoder = new aura_opus_decoder_t;
-    decoder->impl = new OpusDecoderWrapper(sample_rate, channels, duration_ms);
-    decoder->opus_scratch.reserve(512);
-    decoder->pcm_scratch.reserve((sample_rate / 1000) * channels * duration_ms);
+    if (sample_rate <= 0 || channels <= 0 || channels > 2 || duration_ms <= 0) {
+        ESP_LOGE(TAG, "Invalid Opus decoder params: sr=%d ch=%d ms=%d",
+                 sample_rate, channels, duration_ms);
+        return nullptr;
+    }
+
+    int capacity_per_ch = (sample_rate / 1000) * duration_ms;
+    size_t total_samples = (size_t)capacity_per_ch * (size_t)channels;
+    if (capacity_per_ch <= 0 || total_samples > SIZE_MAX / sizeof(int16_t)) {
+        return nullptr;
+    }
+
+    auto *decoder = static_cast<aura_opus_decoder_t *>(
+        calloc(1, sizeof(aura_opus_decoder_t) + total_samples * sizeof(int16_t))
+    );
+    if (!decoder) {
+        ESP_LOGE(TAG, "Failed to allocate Opus decoder bridge struct");
+        return nullptr;
+    }
+
+    decoder->mutex = xSemaphoreCreateMutex();
+    if (!decoder->mutex) {
+        ESP_LOGE(TAG, "Failed to create Opus decoder mutex");
+        free(decoder);
+        return nullptr;
+    }
+
+    int error = OPUS_OK;
+    decoder->dec = opus_decoder_create(sample_rate, channels, &error);
+    if (!decoder->dec || error != OPUS_OK) {
+        ESP_LOGE(TAG, "Failed to create audio decoder, error code: %d", error);
+        if (decoder->dec) {
+            opus_decoder_destroy(decoder->dec);
+        }
+        vSemaphoreDelete(decoder->mutex);
+        free(decoder);
+        return nullptr;
+    }
+
+    decoder->sample_rate = sample_rate;
+    decoder->channels = channels;
+    decoder->pcm_capacity_per_ch = capacity_per_ch;
     return decoder;
 }
 
 void aura_opus_decoder_destroy(aura_opus_decoder_t *decoder)
 {
     if (!decoder) return;
-    delete decoder->impl;
-    delete decoder;
+    if (decoder->mutex) {
+        xSemaphoreTake(decoder->mutex, portMAX_DELAY);
+    }
+    if (decoder->dec) {
+        opus_decoder_destroy(decoder->dec);
+        decoder->dec = nullptr;
+    }
+    if (decoder->mutex) {
+        xSemaphoreGive(decoder->mutex);
+        vSemaphoreDelete(decoder->mutex);
+        decoder->mutex = nullptr;
+    }
+    free(decoder);
 }
 
 void aura_opus_decoder_reset(aura_opus_decoder_t *decoder)
 {
-    if (!decoder || !decoder->impl) return;
-    decoder->impl->ResetState();
+    if (!decoder || !decoder->dec) return;
+    if (decoder->mutex && xSemaphoreTake(decoder->mutex, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    if (decoder->dec) {
+        opus_decoder_ctl(decoder->dec, OPUS_RESET_STATE);
+    }
+    if (decoder->mutex) {
+        xSemaphoreGive(decoder->mutex);
+    }
 }
 
 bool aura_opus_decoder_decode(
@@ -40,16 +106,36 @@ bool aura_opus_decoder_decode(
     size_t *pcm_samples
 )
 {
-    if (!decoder || !decoder->impl || !opus || opus_len == 0 || !pcm_out || !pcm_samples) {
+    if (!decoder || !decoder->dec || !opus || opus_len == 0 || !pcm_out || !pcm_samples) {
+        return false;
+    }
+    if (opus_len > (size_t)INT32_MAX) {
         return false;
     }
 
-    decoder->opus_scratch.assign(opus, opus + opus_len);
-    decoder->pcm_scratch.clear();
-    if (!decoder->impl->Decode(std::move(decoder->opus_scratch), decoder->pcm_scratch)) {
+    if (decoder->mutex && xSemaphoreTake(decoder->mutex, portMAX_DELAY) != pdTRUE) {
         return false;
     }
-    *pcm_out = decoder->pcm_scratch.empty() ? nullptr : decoder->pcm_scratch.data();
-    *pcm_samples = decoder->pcm_scratch.size();
+
+    int decoded_per_ch = opus_decode(
+        decoder->dec,
+        opus,
+        (opus_int32)opus_len,
+        decoder->pcm_scratch,
+        decoder->pcm_capacity_per_ch,
+        0
+    );
+
+    if (decoder->mutex) {
+        xSemaphoreGive(decoder->mutex);
+    }
+
+    if (decoded_per_ch < 0) {
+        ESP_LOGE(TAG, "Failed to decode audio, error code: %d", decoded_per_ch);
+        return false;
+    }
+
+    *pcm_out = decoded_per_ch > 0 ? decoder->pcm_scratch : nullptr;
+    *pcm_samples = (size_t)decoded_per_ch * (size_t)decoder->channels;
     return true;
 }
