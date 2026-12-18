@@ -57,22 +57,6 @@ static void ib_dotted_vline(uint8_t *buf, int bw, int bh, int x, int y, int h, u
     for (int i = 0; i < h; ++i) if ((i % 5) < 3) ib_fill(buf, bw, bh, x, y + i, 1, 1, color);
 }
 
-static void ib_large_scaled(uint8_t *buf, int bw, int bh, int x, int y, int scale, const char *text, uint8_t fg)
-{
-    if (!text || scale < 1) return;
-    while (*text) {
-        uint8_t glyph[8 * 12];
-        memset(glyph, fg == BOARD_WHITE ? BOARD_BLACK : BOARD_WHITE, sizeof(glyph));
-        font_draw_char_large(glyph, 8, 0, 0, *text, fg);
-        for (int gy = 0; gy < 12; ++gy) for (int gx = 0; gx < 8; ++gx) {
-            if (glyph[gy * 8 + gx] == fg)
-                ib_fill(buf, bw, bh, x + gx * scale, y + gy * scale, scale, scale, fg);
-        }
-        x += 9 * scale;
-        ++text;
-    }
-}
-
 /* Clean numeric face for the date/clock. The 5x7 glyphs stay aligned when
  * enlarged, unlike the legacy 8x12 bitmap which makes diagonals look torn. */
 static int ib_clean_scaled_width(const char *text, int scale)
@@ -156,7 +140,20 @@ static void ib_date(uint8_t *buf, int bw, int bh, int x, int y, int month, int d
     ib_clean_scaled(buf, bw, bh, x + (180 - date_width) / 2, y + 3, 2, date, color);
 }
 
-static void ib_weather_icon(uint8_t *buf, int bw, int bh, int x, int y, int icon, uint8_t color)
+static bool ib_cloud_inside(int px, int py, int yoff)
+{
+    int cy = py - yoff;
+    int dlx = px - 11, dly = cy - 20;
+    if (dlx * dlx + dly * dly <= 36) return true;
+    int dcx = px - 19, dcy = cy - 15;
+    if (dcx * dcx + dcy * dcy <= 58) return true;
+    int drx = px - 26, dry = cy - 20;
+    if (drx * drx + dry * dry <= 30) return true;
+    if (px >= 11 && px <= 26 && cy >= 18 && cy <= 26) return true;
+    return false;
+}
+
+static void ib_weather_icon(uint8_t *buf, int bw, int bh, int x, int y, int icon, uint8_t bg, uint8_t fg)
 {
     icon = ib_clamp(icon, 0, 3);
     if (icon == 0) {
@@ -168,22 +165,110 @@ static void ib_weather_icon(uint8_t *buf, int bw, int bh, int x, int y, int icon
                 int dy = py - 18;
                 int distance = dx * dx + dy * dy;
                 if (distance >= 52 && distance <= 92)
-                    ib_fill(buf, bw, bh, x + px, y + py, 1, 1, color);
+                    ib_fill(buf, bw, bh, x + px, y + py, 1, 1, fg);
             }
         }
-        ib_fill(buf, bw, bh, x + 17, y + 1, 2, 5, color);
-        ib_fill(buf, bw, bh, x + 17, y + 30, 2, 5, color);
-        ib_fill(buf, bw, bh, x + 1, y + 17, 5, 2, color);
-        ib_fill(buf, bw, bh, x + 30, y + 17, 5, 2, color);
-        ib_fill(buf, bw, bh, x + 5, y + 5, 3, 3, color);
-        ib_fill(buf, bw, bh, x + 28, y + 5, 3, 3, color);
-        ib_fill(buf, bw, bh, x + 5, y + 28, 3, 3, color);
-        ib_fill(buf, bw, bh, x + 28, y + 28, 3, 3, color);
+        ib_fill(buf, bw, bh, x + 17, y + 1, 2, 5, fg);
+        ib_fill(buf, bw, bh, x + 17, y + 30, 2, 5, fg);
+        ib_fill(buf, bw, bh, x + 1, y + 17, 5, 2, fg);
+        ib_fill(buf, bw, bh, x + 30, y + 17, 5, 2, fg);
+        ib_fill(buf, bw, bh, x + 5, y + 5, 3, 3, fg);
+        ib_fill(buf, bw, bh, x + 28, y + 5, 3, 3, fg);
+        ib_fill(buf, bw, bh, x + 5, y + 28, 3, 3, fg);
+        ib_fill(buf, bw, bh, x + 28, y + 28, 3, 3, fg);
         return;
     }
-    ib_fill(buf, bw, bh, x + 5, y + 20, 26, 9, color); ib_fill(buf, bw, bh, x + 10, y + 14, 17, 12, color); ib_fill(buf, bw, bh, x + 18, y + 10, 10, 15, color);
-    if (icon == 2) for (int i = 0; i < 3; ++i) { ib_fill(buf, bw, bh, x + 9 + i * 9, y + 30, 2, 5, color); ib_fill(buf, bw, bh, x + 11 + i * 9, y + 35, 2, 2, color); }
-    else if (icon == 3) { ib_fill(buf, bw, bh, x + 9, y + 31, 4, 4, color); ib_fill(buf, bw, bh, x + 18, y + 34, 4, 4, color); ib_fill(buf, bw, bh, x + 27, y + 31, 4, 4, color); }
+
+    int yoff = (icon == 1) ? 0 : -3;
+    for (int py = 0; py < 36; ++py) {
+        for (int px = 0; px < 36; ++px) {
+            if (!ib_cloud_inside(px, py, yoff)) continue;
+            bool border = false;
+            for (int dy = -2; dy <= 2 && !border; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (dx * dx + dy * dy <= 4 && !ib_cloud_inside(px + dx, py + dy, yoff)) {
+                        border = true;
+                        break;
+                    }
+                }
+            }
+            ib_fill(buf, bw, bh, x + px, y + py, 1, 1, border ? fg : bg);
+        }
+    }
+
+    if (icon == 2) {
+        for (int i = 0; i < 3; ++i) {
+            int rx = 11 + i * 7;
+            for (int k = 0; k < 6; ++k) {
+                ib_fill(buf, bw, bh, x + rx - (k / 2), y + 27 + k, 2, 1, fg);
+            }
+        }
+    } else if (icon == 3) {
+        static const int snow_cx[3] = { 11, 19, 27 };
+        static const int snow_cy[3] = { 29, 31, 29 };
+        static const int pts[9][2] = {
+            {0, 0}, {-2, 0}, {2, 0}, {0, -2}, {0, 2},
+            {-1, -1}, {1, -1}, {-1, 1}, {1, 1}
+        };
+        for (int i = 0; i < 3; ++i) {
+            for (int p = 0; p < 9; ++p) {
+                ib_fill(buf, bw, bh, x + snow_cx[i] + pts[p][0],
+                        y + snow_cy[i] + pts[p][1], 1, 1, fg);
+            }
+        }
+    }
+}
+
+static void ib_degree_ring_lg(uint8_t *buf, int bw, int bh, int x, int y, uint8_t fg)
+{
+    static const uint8_t rows[7] = {
+        0x1C, /* ..###.. */
+        0x36, /* .##.##. */
+        0x63, /* ##...## */
+        0x63, /* ##...## */
+        0x63, /* ##...## */
+        0x36, /* .##.##. */
+        0x1C, /* ..###.. */
+    };
+    for (int r = 0; r < 7; ++r) {
+        for (int c = 0; c < 7; ++c) {
+            if (rows[r] & (1 << (6 - c))) {
+                ib_fill(buf, bw, bh, x + c, y + r, 1, 1, fg);
+            }
+        }
+    }
+}
+
+static void ib_degree_ring_sm(uint8_t *buf, int bw, int bh, int x, int y, uint8_t fg)
+{
+    static const uint8_t rows[4] = {
+        0x6, /* .##. */
+        0x9, /* #..# */
+        0x9, /* #..# */
+        0x6, /* .##. */
+    };
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (rows[r] & (1 << (3 - c))) {
+                ib_fill(buf, bw, bh, x + c, y + r, 1, 1, fg);
+            }
+        }
+    }
+}
+
+static const char *ib_weather_label(int icon, int lang)
+{
+    icon = ib_clamp(icon, 0, 3);
+    if (lang == 1) {
+        static const char *const en[4] = { "SUN", "CLOUD", "RAIN", "SNOW" };
+        return en[icon];
+    }
+    if (lang == 2) {
+        static const char *const ja[4] = { "晴れ", "くもり", "雨", "雪" };
+        return ja[icon];
+    }
+    static const char *const zh[4] = { "晴", "多云", "雨", "雪" };
+    return zh[icon];
 }
 
 static void ib_segment_bar(uint8_t *buf, int bw, int bh, int x, int y, int w, int h, int pct, uint8_t bg, uint8_t fg)
@@ -325,19 +410,45 @@ void panels_draw_info_board(uint8_t *graybuf, int width, int height, const aura_
     ib_center_utf8(graybuf, width, 18, 180, 184, status_top, fg);
     ib_center_utf8(graybuf, width, 18, 180, 207, status_bottom, fg);
 
-    font_draw_utf8(graybuf, width, 230, 34, state->weather_valid && state->weather_city[0] ? state->weather_city : "--", fg);
-    ib_weather_icon(graybuf, width, height, 231, 54, state->weather_valid ? state->weather_icon : 0, fg);
-    char temperature[16];
-    if (state->weather_valid) snprintf(temperature, sizeof(temperature), "%.0f*", state->temperature);
-    else snprintf(temperature, sizeof(temperature), "--*");
-    ib_large_scaled(graybuf, width, height, 276, 51, 3, temperature, fg);
-    font_draw_string(graybuf, width, 357, 65, "C", fg);
+    const char *city = state->weather_valid && state->weather_city[0] ? state->weather_city : "--";
+    font_draw_utf8(graybuf, width, 230, 33, city, fg);
+    if (state->weather_valid) {
+        const char *cond = ib_weather_label(state->weather_icon, lang);
+        int city_w = font_utf8_width(city);
+        int cond_w = font_utf8_width(cond);
+        if (230 + city_w + 8 + cond_w <= 382) {
+            ib_right_utf8(graybuf, width, 382, 33, cond, fg);
+        }
+    }
+    ib_weather_icon(graybuf, width, height, 229, 53, state->weather_valid ? state->weather_icon : 0, bg, fg);
+    char temp_num[16];
+    if (state->weather_valid) snprintf(temp_num, sizeof(temp_num), "%.0f", state->temperature);
+    else strlcpy(temp_num, "--", sizeof(temp_num));
+    ib_clean_scaled(graybuf, width, height, 274, 54, 4, temp_num, fg);
     {
-        char hi_lo[24];
+        int cur_x = 274 + ib_clean_scaled_width(temp_num, 4) + 4;
+        ib_degree_ring_lg(graybuf, width, height, cur_x, 54, fg);
+        cur_x += 10;
+        ib_clean_scaled(graybuf, width, height, cur_x, 56, 2, "C", fg);
+    }
+    {
         if (state->weather_valid && state->weather_low > -90.0f && state->weather_high > -90.0f) {
-            snprintf(hi_lo, sizeof(hi_lo), "%.0f* - %.0f*", state->weather_low, state->weather_high);
-            font_draw_string_2x(graybuf, width, 278, 91, hi_lo, fg);
-            font_draw_string(graybuf, width, 358, 96, "C", fg);
+            char low_s[12], high_s[12];
+            snprintf(low_s, sizeof(low_s), "%.0f", state->weather_low);
+            snprintf(high_s, sizeof(high_s), "%.0f", state->weather_high);
+            int rx = 274;
+            int ry = 95;
+            font_draw_utf8(graybuf, width, rx, ry, low_s, fg);
+            rx += font_utf8_width(low_s) + 1;
+            ib_degree_ring_sm(graybuf, width, height, rx, ry + 2, fg);
+            rx += 6 + 3;
+            font_draw_utf8(graybuf, width, rx, ry, "~", fg);
+            rx += 8 + 3;
+            font_draw_utf8(graybuf, width, rx, ry, high_s, fg);
+            rx += font_utf8_width(high_s) + 1;
+            ib_degree_ring_sm(graybuf, width, height, rx, ry + 2, fg);
+            rx += 6;
+            font_draw_utf8(graybuf, width, rx, ry, "C", fg);
         }
     }
 

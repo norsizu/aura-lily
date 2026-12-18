@@ -281,7 +281,7 @@ static const i18n_text_t T_MENU_WARDROBE  = {{ "衣柜", "Closet", "衣装" }};
 static const i18n_text_t T_MENU_MUSIC     = {{ "音乐", "Music", "音楽" }};
 static const i18n_text_t T_MENU_TRANSFER  = {{ "文件管理", "Files", "ファイル" }};
 static const i18n_text_t T_MENU_SETTINGS  = {{ "设置", "Setup", "設定" }};
-static const i18n_text_t T_MENU_VOLUME    = {{ "音量", "Vol", "音量" }};
+static const i18n_text_t T_MENU_VOLUME    = {{ "声音与唤醒", "Audio", "音声・起動" }};
 static const i18n_text_t T_MENU_SLEEP     = {{ "休眠", "Sleep", "休止" }};
 /* 语言项三语固定用英文，保证任何语种下都能找到换语言入口 */
 static const i18n_text_t T_MENU_LANGUAGE  = {{ "Language", "Language", "Language" }};
@@ -301,6 +301,9 @@ static const i18n_text_t T_TRANSFER_START_ERR = {{ "文件服务启动失败", "
 static const i18n_text_t T_VOLUME_DOWN    = {{ "音量 -", "Vol -", "音量 -" }};
 static const i18n_text_t T_VOLUME_UP      = {{ "音量 +", "Vol +", "音量 +" }};
 static const i18n_text_t T_VOLUME_LABEL   = {{ "音量", "Volume", "音量" }};
+static const i18n_text_t T_AUDIO_WAKE_TITLE = {{ "声音与唤醒", "Audio & Wake", "音声・起動" }};
+static const i18n_text_t T_WAKE_SENS_LABEL  = {{ "唤醒灵敏度", "Wake Sensitivity", "起動感度" }};
+static const i18n_text_t T_VOLUME_FOOTER    = {{ "右键切换  左键调节  长按返回", "Right next  Left adj  Hold back", "右:切替  左:調整  長押し:戻る" }};
 static const i18n_text_t T_SLEEP_LABEL    = {{ "休眠时间", "Sleep timer", "休止時間" }};
 static const i18n_text_t T_MUSIC_TITLE    = {{ "音乐播放", "Music", "音楽" }};
 static const i18n_text_t T_MUSIC_PLAY     = {{ "播放音乐", "Play", "再生" }};
@@ -818,8 +821,19 @@ static bool s_music_folder_has_next_page = false;
 typedef enum {
     VOLUME_MENU_DOWN = 0,
     VOLUME_MENU_UP,
+    VOLUME_MENU_WAKE_SENS,
     VOLUME_MENU_COUNT,
 } volume_menu_item_t;
+
+typedef enum {
+    WAKE_SENS_HIGH   = 0,  /* 0.2 — 高 */
+    WAKE_SENS_MEDIUM = 1,  /* 0.4 — 中 (默认) */
+    WAKE_SENS_NORMAL = 2,  /* 0.6 — 一般 */
+    WAKE_SENS_COUNT  = 3,
+} wake_sensitivity_t;
+
+static const float s_wake_sens_thresholds[WAKE_SENS_COUNT] = { 0.2f, 0.4f, 0.6f };
+static volatile wake_sensitivity_t s_wake_sens = WAKE_SENS_MEDIUM;
 
 enum {
     SLEEP_MENU_DEEP_SLEEP = 0,
@@ -1471,6 +1485,22 @@ static void draw_store_hub_screen(uint8_t *graybuf, int coins)
                       tr_text(&T_SETTINGS_FOOTER));
 }
 
+static const char *wake_sensitivity_short_label(wake_sensitivity_t lvl)
+{
+    switch (lvl) {
+        case WAKE_SENS_HIGH:
+            return (s_ui_language == AURA_LANG_EN) ? "High" :
+                   (s_ui_language == AURA_LANG_JA) ? "高" : "高";
+        case WAKE_SENS_NORMAL:
+            return (s_ui_language == AURA_LANG_EN) ? "Std" :
+                   (s_ui_language == AURA_LANG_JA) ? "標準" : "一般";
+        case WAKE_SENS_MEDIUM:
+        default:
+            return (s_ui_language == AURA_LANG_EN) ? "Mid" :
+                   (s_ui_language == AURA_LANG_JA) ? "中" : "中";
+    }
+}
+
 static void get_settings_grid_items(const char *titles[SETTINGS_MENU_COUNT],
                                     const char *values[SETTINGS_MENU_COUNT])
 {
@@ -1483,7 +1513,7 @@ static void get_settings_grid_items(const char *titles[SETTINGS_MENU_COUNT],
 
     snprintf(s_settings_card_values[SETTINGS_MENU_VOLUME],
              sizeof(s_settings_card_values[SETTINGS_MENU_VOLUME]),
-             "%d%%", s_output_volume);
+             "%d%%·%s", s_output_volume, wake_sensitivity_short_label(s_wake_sens));
     int sleep_min = aura_ui_get_sleep_timeout_minutes();
     if (s_deep_sleep_sched != DEEP_SLEEP_OFF) {
         const char *short_lbl = NULL;
@@ -1749,11 +1779,22 @@ static void update_power_save_state(bool deep_sleep_standby, bool high_perf)
 
 static void draw_volume_panel_screen(uint8_t *graybuf)
 {
+    const char *wake_opts[3] = {
+        (s_ui_language == AURA_LANG_EN) ? "High 0.2" : "高 0.2",
+        (s_ui_language == AURA_LANG_EN) ? "Mid 0.4"  : "中 0.4",
+        (s_ui_language == AURA_LANG_EN) ? "Std 0.6"  :
+        (s_ui_language == AURA_LANG_JA) ? "標準 0.6" : "一般 0.6",
+    };
+    int lvl = (int)s_wake_sens;
+    if (lvl < 0 || lvl >= WAKE_SENS_COUNT) lvl = (int)WAKE_SENS_MEDIUM;
     mg_draw_volume_panel(graybuf, (int)s_volume_menu_sel, s_output_volume,
-                         tr_text(&T_VOLUME_LABEL),
+                         lvl, s_wake_sens_thresholds[lvl],
+                         tr_text(&T_AUDIO_WAKE_TITLE),
                          tr_text(&T_VOLUME_DOWN),
                          tr_text(&T_VOLUME_UP),
-                         tr_text(&T_SETTINGS_FOOTER));
+                         tr_text(&T_WAKE_SENS_LABEL),
+                         wake_opts,
+                         tr_text(&T_VOLUME_FOOTER));
 }
 
 static void draw_sleep_panel_screen(uint8_t *graybuf)
@@ -2316,6 +2357,55 @@ static void audio_apply_output_volume(int volume)
 
     char text[32];
     snprintf(text, sizeof(text), "%s %d%%", tr_text(&T_VOLUME_LABEL), s_output_volume);
+    ui_set_dialogue(text, 12);
+}
+
+static void wake_sensitivity_load(void)
+{
+    nvs_handle_t nvs = 0;
+    uint8_t val = (uint8_t)WAKE_SENS_MEDIUM;
+    if (nvs_open("companion", NVS_READONLY, &nvs) == ESP_OK) {
+        if (nvs_get_u8(nvs, "wake_sens", &val) == ESP_OK &&
+            val < (uint8_t)WAKE_SENS_COUNT) {
+            s_wake_sens = (wake_sensitivity_t)val;
+        }
+        nvs_close(nvs);
+    }
+    int lvl = (int)s_wake_sens;
+    if (lvl < 0 || lvl >= WAKE_SENS_COUNT) lvl = (int)WAKE_SENS_MEDIUM;
+    wake_word_set_threshold(s_wake_sens_thresholds[lvl]);
+    ESP_LOGI(TAG, "Wake sensitivity initialized: %s (%.2f)",
+             wake_sensitivity_short_label((wake_sensitivity_t)lvl),
+             s_wake_sens_thresholds[lvl]);
+}
+
+static void wake_sensitivity_save(wake_sensitivity_t lvl)
+{
+    nvs_handle_t nvs = 0;
+    if (nvs_open("companion", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_set_u8(nvs, "wake_sens", (uint8_t)lvl);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void wake_sensitivity_apply(wake_sensitivity_t lvl)
+{
+    if ((int)lvl < 0 || (int)lvl >= WAKE_SENS_COUNT) {
+        lvl = WAKE_SENS_MEDIUM;
+    }
+    s_wake_sens = lvl;
+    wake_word_set_threshold(s_wake_sens_thresholds[(int)lvl]);
+    wake_sensitivity_save(lvl);
+    ESP_LOGI(TAG, "Wake sensitivity updated: %s (%.2f)",
+             wake_sensitivity_short_label(lvl),
+             s_wake_sens_thresholds[(int)lvl]);
+    char text[40];
+    snprintf(text, sizeof(text), "%s: %s (%.1f)",
+             tr_text(&T_WAKE_SENS_LABEL),
+             wake_sensitivity_short_label(lvl),
+             s_wake_sens_thresholds[(int)lvl]);
     ui_set_dialogue(text, 12);
 }
 
@@ -4172,8 +4262,12 @@ static void input_task(void *arg)
                         int sel = (int)s_volume_menu_sel;
                         if (sel == VOLUME_MENU_DOWN) {
                             audio_apply_output_volume(s_output_volume - 5);
-                        } else {
+                        } else if (sel == VOLUME_MENU_UP) {
                             audio_apply_output_volume(s_output_volume + 5);
+                        } else {
+                            wake_sensitivity_t next_lvl = (wake_sensitivity_t)(
+                                ((int)s_wake_sens + 1) % WAKE_SENS_COUNT);
+                            wake_sensitivity_apply(next_lvl);
                         }
                         aura_ui_mark_dirty();
                     } else if (mkey_evt == BTN_EVENT_KEY_LONG) {
@@ -4904,6 +4998,8 @@ static void input_task(void *arg)
                             ui_set_dialogue(wifi_manager_is_connected() ? tr_text(&T_CONNECTING) : tr_text(&T_VOICE_OFFLINE), 20);
                             continue;
                         }
+                        update_power_save_state(false, true);
+                        s_high_perf_until_ms = esp_timer_get_time() / 1000 + 20000;
 
                         /*
                          * === "豆豆，XXX" 连续拾取模式 ===
@@ -4967,14 +5063,18 @@ static void input_task(void *arg)
                         bool had_speech = false;
                         bool cancel_recording = false;
                         int vad_chunk_cnt = 0;
+                        int ww_noise_floor = wake_word_get_noise_floor_rms() * MIC_SW_GAIN;
+                        if (ww_noise_floor < 0) ww_noise_floor = 0;
+                        if (ww_noise_floor > 400) ww_noise_floor = 400;
 
                         ESP_LOGI(
                             TAG,
-                            "Wake VAD started (silence=%dms no_speech=%dms min_speech=%dms max=%dms)",
+                            "Wake VAD started (silence=%dms no_speech=%dms min_speech=%dms max=%dms noise=%d)",
                             WW_VAD_SILENCE_MS,
                             WW_VAD_NO_SPEECH_MS,
                             WW_VAD_MIN_SPEECH_MS,
-                            WW_VAD_MAX_RECORD_MS
+                            WW_VAD_MAX_RECORD_MS,
+                            ww_noise_floor
                         );
 
                         while (fsm_get_state() == AURA_STATE_LISTENING) {
@@ -5048,10 +5148,32 @@ static void input_task(void *arg)
                             }
                             int64_t vad_eval_ms = esp_timer_get_time() / 1000;
 
+                            if (ww_noise_floor == 0 || rms < ww_noise_floor) {
+                                ww_noise_floor = (ww_noise_floor == 0) ? rms : (ww_noise_floor * 3 + rms) / 4;
+                            } else if (!had_speech && chunk_peak < WW_VAD_SPEECH_START_PEAK) {
+                                ww_noise_floor += (rms - ww_noise_floor) / 16;
+                                if (ww_noise_floor > 400) ww_noise_floor = 400;
+                            }
+                            int dynamic_silence_thresh = (ww_noise_floor * 3) / 2 + 100;
+                            if (dynamic_silence_thresh < WW_VAD_SILENCE_THRESHOLD) {
+                                dynamic_silence_thresh = WW_VAD_SILENCE_THRESHOLD;
+                            }
+                            if (dynamic_silence_thresh > 550) {
+                                dynamic_silence_thresh = 550;
+                            }
+                            int dynamic_start_rms = ww_noise_floor * 2 + 140;
+                            if (dynamic_start_rms < WW_VAD_SPEECH_START_RMS) {
+                                dynamic_start_rms = WW_VAD_SPEECH_START_RMS;
+                            }
+                            if (dynamic_start_rms > 650) {
+                                dynamic_start_rms = 650;
+                            }
+
                             vad_chunk_cnt++;
                             if (vad_chunk_cnt <= 5 || vad_chunk_cnt % 20 == 0) {
-                                ESP_LOGI(TAG, "VAD #%d: rms=%d peak=%d pos=%d",
-                                         vad_chunk_cnt, rms, chunk_peak, (int)ww_batch_pos);
+                                ESP_LOGI(TAG, "VAD #%d: rms=%d peak=%d noise=%d thr=%d had=%d pos=%d",
+                                         vad_chunk_cnt, rms, chunk_peak, ww_noise_floor,
+                                         dynamic_silence_thresh, had_speech ? 1 : 0, (int)ww_batch_pos);
                             }
 
                             /* 更新 UI 音量条 */
@@ -5061,27 +5183,22 @@ static void input_task(void *arg)
                             g_state.mic_level = mic_level;
                             aura_ui_mark_dirty();
 
-                            /* VAD 判定 */
-                            int speech_start_threshold = had_speech ?
-                                WW_VAD_SILENCE_THRESHOLD : WW_VAD_SPEECH_START_RMS;
-                            bool speech_like = rms >= speech_start_threshold;
-                            if (!had_speech && chunk_peak < WW_VAD_SPEECH_START_PEAK) {
-                                speech_like = false;
-                            }
-                            if (speech_like) {
+                            /* 两阶段 VAD 判定：开口需能量+峰值，确认后跟踪适应性静音门限 */
+                            if (!had_speech) {
                                 if (speech_candidate_started_ms < 0) {
-                                    speech_candidate_started_ms = vad_eval_ms - chunk_ms;
-                                    if (speech_candidate_started_ms < rec_start_ms) {
-                                        speech_candidate_started_ms = rec_start_ms;
+                                    if (rms >= dynamic_start_rms && chunk_peak >= WW_VAD_SPEECH_START_PEAK) {
+                                        speech_candidate_started_ms = vad_eval_ms - chunk_ms;
+                                        if (speech_candidate_started_ms < rec_start_ms) {
+                                            speech_candidate_started_ms = rec_start_ms;
+                                        }
                                     }
-                                }
-                                if (!had_speech) {
+                                } else if (rms >= dynamic_silence_thresh) {
                                     int64_t speech_ms = vad_eval_ms - speech_candidate_started_ms;
                                     if (speech_ms >= WW_VAD_MIN_SPEECH_MS) {
                                         had_speech = true;
                                         last_speech_ms = vad_eval_ms;
-                                        ESP_LOGI(TAG, "VAD: speech confirmed after %lld ms",
-                                                 (long long)speech_ms);
+                                        ESP_LOGI(TAG, "VAD: speech confirmed after %lld ms (rms=%d peak=%d thr=%d)",
+                                                 (long long)speech_ms, rms, chunk_peak, dynamic_silence_thresh);
                                         ww_send_started = pcm_upload_begin(
                                             ww_batch_buf, WW_BATCH_MAX_SAMPLES, false);
                                         if (!ww_send_started) {
@@ -5093,10 +5210,10 @@ static void input_task(void *arg)
                                         pcm_upload_update(ww_batch_pos);
                                     }
                                 } else {
-                                    last_speech_ms = vad_eval_ms;
+                                    speech_candidate_started_ms = -1;
                                 }
-                            } else {
-                                speech_candidate_started_ms = -1;
+                            } else if (rms >= dynamic_silence_thresh) {
+                                last_speech_ms = vad_eval_ms;
                             }
 
                             if (had_speech && (vad_eval_ms - last_speech_ms > WW_VAD_SILENCE_MS)) {
@@ -5293,6 +5410,9 @@ static void input_task(void *arg)
             bool continuous_had_speech = false;
             int64_t continuous_last_speech_ms = record_start_ms;
             int64_t continuous_speech_candidate_ms = -1;
+            int continuous_noise_floor = wake_word_get_noise_floor_rms() * MIC_SW_GAIN;
+            if (continuous_noise_floor < 0) continuous_noise_floor = 0;
+            if (continuous_noise_floor > 400) continuous_noise_floor = 400;
 
             while (fsm_get_state() == AURA_STATE_LISTENING) {
                 task_wdt_reset_if(wdt_enabled);
@@ -5436,26 +5556,45 @@ static void input_task(void *arg)
                 if (continuous_recording) {
                     int64_t vad_now_ms = esp_timer_get_time() / 1000;
                     if (vad_now_ms - record_start_ms >= CONTINUOUS_VAD_ECHO_GUARD_MS) {
+                        if (continuous_noise_floor == 0 || rms < continuous_noise_floor) {
+                            continuous_noise_floor = (continuous_noise_floor == 0)
+                                ? rms : (continuous_noise_floor * 3 + rms) / 4;
+                        } else if (!continuous_had_speech &&
+                                   chunk_peak < CONTINUOUS_VAD_SPEECH_START_PEAK) {
+                            continuous_noise_floor += (rms - continuous_noise_floor) / 16;
+                            if (continuous_noise_floor > 400) continuous_noise_floor = 400;
+                        }
+                        int cont_silence_thresh = (continuous_noise_floor * 3) / 2 + 100;
+                        if (cont_silence_thresh < CONTINUOUS_VAD_SILENCE_THRESHOLD) {
+                            cont_silence_thresh = CONTINUOUS_VAD_SILENCE_THRESHOLD;
+                        }
+                        if (cont_silence_thresh > 550) cont_silence_thresh = 550;
+                        int cont_start_rms = continuous_noise_floor * 2 + 140;
+                        if (cont_start_rms < CONTINUOUS_VAD_SPEECH_START_RMS) {
+                            cont_start_rms = CONTINUOUS_VAD_SPEECH_START_RMS;
+                        }
+                        if (cont_start_rms > 650) cont_start_rms = 650;
+
                         if (!continuous_had_speech) {
                             if (continuous_speech_candidate_ms < 0) {
-                                if (rms >= CONTINUOUS_VAD_SPEECH_START_RMS &&
+                                if (rms >= cont_start_rms &&
                                     chunk_peak >= CONTINUOUS_VAD_SPEECH_START_PEAK) {
                                     continuous_speech_candidate_ms = vad_now_ms;
                                 }
-                            } else if (rms >= CONTINUOUS_VAD_SILENCE_THRESHOLD) {
+                            } else if (rms >= cont_silence_thresh) {
                                 if (vad_now_ms - continuous_speech_candidate_ms >=
                                     CONTINUOUS_VAD_MIN_SPEECH_MS) {
                                     continuous_had_speech = true;
                                     continuous_last_speech_ms = vad_now_ms;
                                     ESP_LOGI(TAG,
-                                             "Hands-free VAD speech confirmed after %lld ms (rms=%d peak=%d)",
+                                             "Hands-free VAD speech confirmed after %lld ms (rms=%d peak=%d thr=%d)",
                                              (long long)(vad_now_ms - record_start_ms),
-                                             rms, chunk_peak);
+                                             rms, chunk_peak, cont_silence_thresh);
                                 }
                             } else {
                                 continuous_speech_candidate_ms = -1;
                             }
-                        } else if (rms >= CONTINUOUS_VAD_SILENCE_THRESHOLD) {
+                        } else if (rms >= cont_silence_thresh) {
                             continuous_last_speech_ms = vad_now_ms;
                         }
                     }
@@ -5650,6 +5789,7 @@ void app_main(void)
     aura_ui_sleep_timeout_init();
     audio_volume_load();
     deep_sleep_schedule_load();
+    wake_sensitivity_load();
 
 #ifdef CONFIG_PM_ENABLE
     esp_pm_config_t pm_cfg = {

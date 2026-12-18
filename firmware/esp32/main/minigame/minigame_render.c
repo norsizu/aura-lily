@@ -1390,26 +1390,32 @@ void mg_draw_sleep_panel(uint8_t *graybuf, int sel, const char *title,
 }
 
 void mg_draw_volume_panel(uint8_t *graybuf, int sel, int volume_pct,
+                          int wake_level, float wake_threshold,
                           const char *title, const char *minus_label,
-                          const char *plus_label, const char *footer)
+                          const char *plus_label, const char *wake_title,
+                          const char *const wake_labels[3],
+                          const char *footer)
 {
     if (!graybuf) return;
     if (sel < 0) sel = 0;
-    if (sel > 1) sel = 1;
+    if (sel > 2) sel = 2;
     if (volume_pct < 0) volume_pct = 0;
     if (volume_pct > 100) volume_pct = 100;
+    if (wake_level < 0) wake_level = 0;
+    if (wake_level > 2) wake_level = 2;
 
-    char badge[16];
-    snprintf(badge, sizeof(badge), "%d%%", volume_pct);
+    char badge[24];
+    snprintf(badge, sizeof(badge), "%d%% · %.1f", volume_pct, wake_threshold);
     gb_fill_paper_bg(graybuf, 0, 24, RLCD_WIDTH, 252);
-    gb_draw_studio_chrome(graybuf, (title && title[0]) ? title : "音量", badge, footer);
+    gb_draw_studio_chrome(graybuf, (title && title[0]) ? title : "声音与唤醒", badge, footer);
 
-    const int cx = 22, cy = 36, cw = 356, ch = 224;
-    gb_paper_card(graybuf, cx, cy, cw, ch, 10, false);
+    /* Card A: Output Volume */
+    const int cx = 16, cy = 32, cw = 368, ch = 134;
+    gb_paper_card(graybuf, cx, cy, cw, ch, 8, sel <= 1);
 
-    /* Left NikoAPI Speaker + Right Numeric Readout */
     ui_icon_draw(graybuf, RLCD_WIDTH, RLCD_HEIGHT, &UI_ICON_HERO_SPEAKER,
-                 cx + 28, cy + 14, 0x00);
+                 cx + 10, cy + 8, 0x00);
+
     char vol_big[16];
     snprintf(vol_big, sizeof(vol_big), "%d%%", volume_pct);
     int v1w = font_string_width(vol_big);
@@ -1417,28 +1423,25 @@ void mg_draw_volume_panel(uint8_t *graybuf, int sel, int volume_pct,
         uint8_t tmp[48 * 8];
         memset(tmp, 0xFF, sizeof(tmp));
         font_draw_string(tmp, 48, 0, 0, vol_big, 0x00);
-        int sx0 = cx + 114 + (cw - 142 - v1w * 4) / 2;
-        int sy0 = cy + 16;
+        const int sx0 = cx + 98;
+        const int sy0 = cy + 12;
         for (int r = 0; r < 7; r++) {
             for (int c = 0; c < v1w; c++) {
                 if (tmp[r * 48 + c] < 128) {
-                    gb_fill(graybuf, sx0 + c * 4, sy0 + r * 4, 4, 4, 0x00);
+                    gb_fill(graybuf, sx0 + c * 3, sy0 + r * 3, 3, 3, 0x00);
                 }
             }
         }
     }
-    gb_dashed_hline(graybuf, cx + 114, cy + 52, cw - 142, 0x00);
     const char *sub = "OUTPUT GAIN";
     int sub_w = font_string_width(sub);
-    font_draw_string(graybuf, RLCD_WIDTH, cx + 114 + (cw - 142 - sub_w) / 2,
-                     cy + 62, sub, 0x00);
+    font_draw_string(graybuf, RLCD_WIDTH, cx + cw - 14 - sub_w, cy + 18, sub, 0x00);
 
     /* 20-segment Equalizer Bar */
     const int seg_count = 20;
-    const int seg_w = 12, seg_gap = 3, seg_h = 34;
-    const int total_w = seg_count * seg_w + (seg_count - 1) * seg_gap;
-    const int sx = cx + (cw - total_w) / 2;
-    const int sy = cy + 104;
+    const int seg_w = 10, seg_gap = 3, seg_h = 22;
+    const int sx = cx + 98;
+    const int sy = cy + 48;
     const int lit = (volume_pct + 2) / 5;
     for (int i = 0; i < seg_count; i++) {
         int bx = sx + i * (seg_w + seg_gap);
@@ -1449,14 +1452,14 @@ void mg_draw_volume_panel(uint8_t *graybuf, int sel, int volume_pct,
         }
     }
 
-    /* 2 Tactile Control Buttons (- / +) */
+    /* 2 Tactile Volume Buttons (- / +) */
     const char *lbls[2] = {
         (minus_label && minus_label[0]) ? minus_label : "音量 -",
         (plus_label && plus_label[0]) ? plus_label : "音量 +",
     };
-    const int btn_w = 148, btn_h = 40, btn_gap = 18;
+    const int btn_w = 162, btn_h = 34, btn_gap = 16;
     const int btn_x0 = cx + (cw - (btn_w * 2 + btn_gap)) / 2;
-    const int btn_y = cy + 160;
+    const int btn_y = cy + 88;
     for (int i = 0; i < 2; i++) {
         int bx = btn_x0 + i * (btn_w + btn_gap);
         bool active = (i == sel);
@@ -1472,6 +1475,48 @@ void mg_draw_volume_panel(uint8_t *graybuf, int sel, int volume_pct,
         mg_draw_utf8_clipped(graybuf, bx + (btn_w - draw_lw) / 2,
                              gb_utf8_cy(btn_y, btn_h),
                              btn_w - 16, lbls[i], fg);
+    }
+
+    /* Card B: Wake Word Sensitivity */
+    const int wx = 16, wy = 176, ww = 368, wh = 92;
+    bool wake_focused = (sel == 2);
+    gb_paper_card(graybuf, wx, wy, ww, wh, 8, wake_focused);
+
+    const char *wtitle = (wake_title && wake_title[0]) ? wake_title : "唤醒灵敏度";
+    mg_draw_utf8_clipped(graybuf, wx + 14, wy + 10, 220, wtitle, 0x00);
+
+    char thr_txt[24];
+    snprintf(thr_txt, sizeof(thr_txt), "THR %.1f", wake_threshold);
+    int thr_w = font_string_width(thr_txt);
+    font_draw_string(graybuf, RLCD_WIDTH, wx + ww - 14 - thr_w, wy + 15, thr_txt, 0x00);
+
+    gb_dashed_hline(graybuf, wx + 12, wy + 33, ww - 24, 0x00);
+
+    static const char *const k_default_wake[3] = { "高 0.2", "中 0.4", "一般 0.6" };
+    const int pw = 106, ph = 36, pgap = 10;
+    const int px0 = wx + (ww - (pw * 3 + pgap * 2)) / 2;
+    const int py = wy + 43;
+    for (int i = 0; i < 3; i++) {
+        int px = px0 + i * (pw + pgap);
+        bool selected = (i == wake_level);
+        const char *plbl = (wake_labels && wake_labels[i] && wake_labels[i][0])
+            ? wake_labels[i] : k_default_wake[i];
+        if (selected) {
+            gb_fill_rrect(graybuf, px, py, pw, ph, 6, 0x00);
+            if (wake_focused) {
+                gb_ascii(graybuf, px + 6, gb_ascii_cy(py, ph), ">", 0xFF);
+                gb_ascii(graybuf, px + pw - 12, gb_ascii_cy(py, ph), "<", 0xFF);
+            }
+        } else {
+            gb_fill_rrect(graybuf, px, py, pw, ph, 6, 0xFF);
+            gb_stroke_rrect(graybuf, px, py, pw, ph, 6, 1, 0x00);
+        }
+        int plw = font_utf8_width(plbl);
+        int max_lbl_w = pw - 22;
+        int draw_pw = (plw > 0 && plw <= max_lbl_w) ? plw : max_lbl_w;
+        mg_draw_utf8_clipped(graybuf, px + (pw - draw_pw) / 2,
+                             gb_utf8_cy(py, ph),
+                             max_lbl_w, plbl, selected ? 0xFF : 0x00);
     }
 }
 

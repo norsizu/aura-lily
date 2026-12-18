@@ -50,7 +50,7 @@ static size_t s_record_pos = 0;
 static bool s_recording = false;
 static bool s_streaming = false;
 static int32_t s_dc_x_prev = 0;
-static int32_t s_dc_y_prev = 0;
+static int64_t s_dc_y_q15 = 0;
 static bool s_dc_primed = false;
 
 // 播放状态
@@ -626,7 +626,7 @@ esp_err_t audio_record_start_stream(void)
 void audio_record_dc_filter_reset(void)
 {
     s_dc_x_prev = 0;
-    s_dc_y_prev = 0;
+    s_dc_y_q15 = 0;
     s_dc_primed = false;
 }
 
@@ -636,13 +636,18 @@ int16_t audio_record_dc_filter(int16_t raw16)
     if (!s_dc_primed) {
         s_dc_primed = true;
         s_dc_x_prev = x;
-        s_dc_y_prev = 0;
+        s_dc_y_q15 = 0;
         return 0;
     }
-    /* y[n] = x[n] - x[n-1] + 0.995 * y[n-1] (32604 / 32768 ~= 0.995) */
-    int32_t y = x - s_dc_x_prev + (int32_t)(((int64_t)s_dc_y_prev * 32604) >> 15);
+    /* Q15 fixed-point state with truncating division toward zero avoids negative
+     * right-shift limit-cycle lockup (which previously stuck y at -199 forever).
+     * y[n] = x[n] - x[n-1] + (32604 / 32768) * y[n-1] (~= 0.995) */
+    int64_t diff_q15 = ((int64_t)(x - s_dc_x_prev)) << 15;
+    int64_t decay_q15 = (s_dc_y_q15 * 32604) / 32768;
+    int64_t y_q15 = diff_q15 + decay_q15;
     s_dc_x_prev = x;
-    s_dc_y_prev = y;
+    s_dc_y_q15 = y_q15;
+    int32_t y = (int32_t)((y_q15 + 16384) >> 15);
     if (y > 32767) return 32767;
     if (y < -32768) return -32768;
     return (int16_t)y;

@@ -41,10 +41,13 @@ void mg_draw_sleep_panel(uint8_t *graybuf, int sel, const char *title,
                          const char *screen_val, const char *screen_desc,
                          const char *cycle_label, const char *footer);
 
-/** 全屏 Studio 音量调节面板（分段进度条 + 减/加触感按钮）。 */
+/** 全屏 Studio 声音与唤醒调节面板（上：音量调节，下：唤醒灵敏度三档切换）。 */
 void mg_draw_volume_panel(uint8_t *graybuf, int sel, int volume_pct,
+                          int wake_level, float wake_threshold,
                           const char *title, const char *minus_label,
-                          const char *plus_label, const char *footer);
+                          const char *plus_label, const char *wake_title,
+                          const char *const wake_labels[3],
+                          const char *footer);
 
 /** 全屏 Studio 列表选择页（用于 Wi-Fi / 音乐菜单 / 目录选择等二级弹窗）。 */
 void mg_draw_sheet_menu(uint8_t *graybuf, int sel, const char *title,

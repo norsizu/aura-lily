@@ -68,6 +68,18 @@ static void draw_weather_icon(uint8_t *buf, int buf_w, int x, int y,
     }
 }
 
+static void draw_degree_3x3(uint8_t *buf, int buf_w, int x, int y, uint8_t color)
+{
+    static const int8_t pts[4][2] = { {1, 0}, {0, 1}, {2, 1}, {1, 2} };
+    for (int i = 0; i < 4; ++i) {
+        int px = x + pts[i][0];
+        int py = y + pts[i][1];
+        if (px >= 0 && px < buf_w && py >= 0 && py < STATUS_BAR_HEIGHT) {
+            buf[py * buf_w + px] = color;
+        }
+    }
+}
+
 static void draw_battery_icon(uint8_t *buf, int buf_w, int x, int y,
                               int percent, bool valid, uint8_t color)
 {
@@ -141,13 +153,15 @@ void status_bar_draw(uint8_t *graybuf, int width, const aura_state_t *state)
     /* 温度 */
     char temp_str[12];
     if (state->temperature > -40.0f) {
-        snprintf(temp_str, sizeof(temp_str), "%.0f*", state->temperature);
+        snprintf(temp_str, sizeof(temp_str), "%.0f", state->temperature);
     } else {
-        snprintf(temp_str, sizeof(temp_str), "--*");
+        snprintf(temp_str, sizeof(temp_str), "--");
     }
-    int temp_w = font_string_width(temp_str);
+    int num_w = font_string_width(temp_str);
+    int temp_w = num_w + 4; /* 1px gap + 3px degree ring */
     rx = temp_right - temp_w;
     font_draw_string(graybuf, width, rx, cy, temp_str, 255);
+    draw_degree_3x3(graybuf, width, rx + num_w + 1, cy, 255);
 
     if (state->battery_valid) {
         char battery_str[8];

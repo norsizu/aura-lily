@@ -5,7 +5,8 @@
 
 /**
  * 初始化唤醒词检测 (MultiNet 命令词识别)
- * 使用 "你好奥拉" / "你好欧拉" 作为唤醒词
+ * 使用 "你好奥拉" / "你好欧拉" (pinyin: ni hao ao la / ni hao ou la)
+ * 作为唤醒词
  */
 esp_err_t wake_word_init(void);
 
@@ -40,3 +41,10 @@ int wake_word_get_trailing_audio(int16_t *out_buf, int max_samples);
 
 /** 清空环形缓冲区 */
 void wake_word_clear_ring_buffer(void);
+
+/** 动态设置/读取唤醒词触发阈值 (clamped [0.10, 0.90]) */
+void wake_word_set_threshold(float threshold);
+float wake_word_get_threshold(void);
+
+/** 获取最近空闲期环境底噪 RMS (原始采集尺度，未乘 MIC_SW_GAIN) */
+int wake_word_get_noise_floor_rms(void);

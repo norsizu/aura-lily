@@ -21,24 +21,34 @@ static volatile bool s_running = false;
 #define WAKE_WORD_COMMAND_TEXT "ni hao ao la"      /* 你好Aura（主发音） */
 #define WAKE_WORD_COMMAND_TEXT_ALT "ni hao ou la"  /* 你好Aura（欧拉变体发音） */
 #define WAKE_WORD_DECOY_COMMAND_ID_BASE 100
-#define WAKE_WORD_ENGINE_THRESHOLD 0.76f
-#define WAKE_WORD_ACCEPT_PROB 0.76f
-#define WAKE_WORD_HIGH_CONF_PROB 0.90f
-#define WAKE_WORD_STRONG_PEAK_PROB 0.85f
+/* 唤醒阈值改为可调 (默认 0.40 中灵敏度，支持 0.20 高 / 0.40 中 / 0.60 一般)。 */
+#define WAKE_WORD_DEFAULT_THRESHOLD 0.40f
+#define WAKE_WORD_MIN_THRESHOLD     0.10f
+#define WAKE_WORD_MAX_THRESHOLD     0.90f
+#define WAKE_WORD_HIGH_CONF_PROB    0.90f
+#define WAKE_WORD_STRONG_PEAK_PROB  0.85f
+
+static volatile float s_target_threshold = WAKE_WORD_DEFAULT_THRESHOLD;
+static float s_applied_threshold = -1.0f;
+static int s_noise_floor_rms = 0;
 
 /*
  * MultiNet is a command recognizer, not a dedicated always-on wake-word model.
  * Running it with only one command in IDLE can force-match nearby loud speech
- * to the configured Aura phrase. Keep guarded model thresholds, add negative
- * classes, then pass every candidate through this acoustic shape gate.
+ * to "dou dou". Keep guarded model thresholds, add negative classes, then pass
+ * every "dou dou" candidate through this acoustic shape gate.
  */
-#define WAKE_WORD_VOICE_RMS_THRESHOLD       18
+/* RMS=18 时办公室底噪也被算成"语音"，导致安静计时攒不够、语音段无限延长，
+ * 正常音量总被 no_pre_quiet / continuous_speech 拒掉，只剩喊叫可用。
+ * 提高语音判定线让底噪归为安静；同时把强命中免检的峰值要求降到正常
+ * 说话音量可达的水平，并放宽说话前的安静时长。 */
+#define WAKE_WORD_VOICE_RMS_THRESHOLD       40
 #define WAKE_WORD_MIN_PEAK_RMS              20
-#define WAKE_WORD_STRONG_PEAK_RMS           2000
+#define WAKE_WORD_STRONG_PEAK_RMS           800
 #define WAKE_WORD_MIN_VOICE_RUN_MS          320
 #define WAKE_WORD_HIGH_CONF_MIN_VOICE_MS    96
 #define WAKE_WORD_MAX_VOICE_RUN_MS          1450
-#define WAKE_WORD_MIN_PRE_QUIET_MS          160
+#define WAKE_WORD_MIN_PRE_QUIET_MS          80
 #define WAKE_WORD_SPEECH_GAP_RESET_MS       220
 #define WAKE_WORD_ACCEPT_COOLDOWN_MS        2500
 
@@ -72,7 +82,7 @@ static int s_voice_gap_ms = 0;
 static int s_quiet_run_ms = 0;
 static int s_pre_voice_quiet_ms = 0;
 static int s_voice_peak_rms = 0;
-/* MultiNet reports often lag the end of the phrase by one audio chunk. */
+/* MultiNet 报告通常晚于词尾音频，保留刚结束的语音段供门控回看。 */
 #define WAKE_WORD_SEGMENT_HOLD_MS 1200
 static int s_prev_voice_peak_rms = 0;
 static int s_prev_voice_run_ms = 0;
@@ -161,7 +171,8 @@ static bool wake_word_gate_accepts(float prob, const char **reason)
         *reason = "cooldown";
         return false;
     }
-    if (prob < WAKE_WORD_ACCEPT_PROB) {
+    float accept_prob = (s_applied_threshold > 0.0f) ? s_applied_threshold : s_target_threshold;
+    if (prob < accept_prob) {
         *reason = "low_prob";
         return false;
     }
@@ -175,7 +186,9 @@ static bool wake_word_gate_accepts(float prob, const char **reason)
         *reason = "accepted_high_conf";
         return true;
     }
-    /* A strong model hit wins over a noisy RMS gate. */
+    /* A strong MultiNet hit is authoritative even when the simple RMS gate
+     * was held open by a noisy mic. Only lower-confidence matches need the
+     * duration/pre-quiet safeguards below. */
     if (prob >= WAKE_WORD_STRONG_PEAK_PROB && peak_rms >= WAKE_WORD_STRONG_PEAK_RMS) {
         s_last_accept_ms = now_ms;
         *reason = "accepted_strong_peak";
@@ -213,7 +226,7 @@ static esp_err_t wake_word_register_commands(void)
         return ret;
     }
 
-    /* Register a pronunciation variant under the same command id. */
+    /* 同一 command_id 注册变体发音，命中任意一个都算唤醒。 */
     ret = esp_mn_commands_add(WAKE_WORD_COMMAND_ID, WAKE_WORD_COMMAND_TEXT_ALT);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Skipping alt wake phrase '%s': 0x%x", WAKE_WORD_COMMAND_TEXT_ALT, ret);
@@ -238,6 +251,48 @@ static esp_err_t wake_word_register_commands(void)
     ESP_LOGI(TAG, "Wake command '%s' registered with %d/%d decoy commands",
              WAKE_WORD_COMMAND_TEXT, decoys_added, decoys_total);
     return ESP_OK;
+}
+
+static float wake_word_clamp_threshold(float threshold)
+{
+    if (threshold < WAKE_WORD_MIN_THRESHOLD) return WAKE_WORD_MIN_THRESHOLD;
+    if (threshold > WAKE_WORD_MAX_THRESHOLD) return WAKE_WORD_MAX_THRESHOLD;
+    return threshold;
+}
+
+static void wake_word_apply_threshold_if_needed(void)
+{
+    if (!s_multinet || !s_model_data) {
+        return;
+    }
+    float target = wake_word_clamp_threshold(s_target_threshold);
+    if (s_applied_threshold < 0.0f || fabsf(target - s_applied_threshold) > 0.001f) {
+        float prev = s_applied_threshold;
+        s_multinet->set_det_threshold(s_model_data, target);
+        s_applied_threshold = target;
+        if (prev < 0.0f) {
+            ESP_LOGI(TAG, "Wake word threshold applied: %.2f", target);
+        } else {
+            ESP_LOGI(TAG, "Wake word threshold applied: %.2f -> %.2f", prev, target);
+        }
+    }
+}
+
+void wake_word_set_threshold(float threshold)
+{
+    float clamped = wake_word_clamp_threshold(threshold);
+    s_target_threshold = clamped;
+    ESP_LOGI(TAG, "Wake word target threshold set: %.2f", clamped);
+}
+
+float wake_word_get_threshold(void)
+{
+    return wake_word_clamp_threshold(s_target_threshold);
+}
+
+int wake_word_get_noise_floor_rms(void)
+{
+    return s_noise_floor_rms;
 }
 
 esp_err_t wake_word_init(void)
@@ -275,17 +330,18 @@ esp_err_t wake_word_init(void)
         return ESP_FAIL;
     }
 
-    /* 使用较高阈值，配合负类和声学门，优先降低环境说话误触发。 */
-    s_multinet->set_det_threshold(s_model_data, WAKE_WORD_ENGINE_THRESHOLD);
+    /* 应用目标阈值，配合负类和声学门平衡灵敏度与误触发。 */
+    s_applied_threshold = -1.0f;
+    wake_word_apply_threshold_if_needed();
 
-    /* 注册 Aura 唤醒词和一组负类命令，避免单命令强制匹配。 */
+    /* 注册 "你好Aura" 和一组负类命令，避免单命令强制匹配。 */
     if (wake_word_register_commands() != ESP_OK) {
         return ESP_FAIL;
     }
 
     int feed_size = s_multinet->get_samp_chunksize(s_model_data);
-    ESP_LOGI(TAG, "Wake word '你好Aura' ready, feed chunk: %d samples, threshold=%.2f/%.2f",
-             feed_size, WAKE_WORD_ENGINE_THRESHOLD, WAKE_WORD_ACCEPT_PROB);
+    ESP_LOGI(TAG, "Wake word '你好Aura' ready, feed chunk: %d samples, threshold=%.2f",
+             feed_size, wake_word_get_threshold());
 
     /* 分配环形缓冲区 (PSRAM) */
     s_ring_buf = heap_caps_malloc(RING_BUF_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -307,6 +363,7 @@ void wake_word_feed(const int16_t *pcm, int samples)
     if (!s_multinet || !s_model_data || !s_running) {
         return;
     }
+    wake_word_apply_threshold_if_needed();
 
     /* 存入环形缓冲区 */
     if (s_ring_buf && samples > 0) {
@@ -326,6 +383,13 @@ void wake_word_feed(const int16_t *pcm, int samples)
 
     int chunk_ms = (samples * 1000 + 16000 - 1) / 16000;
     int rms = wake_word_pcm_rms(pcm, samples);
+    if (s_noise_floor_rms == 0) {
+        s_noise_floor_rms = rms;
+    } else if (rms < s_noise_floor_rms) {
+        s_noise_floor_rms = (s_noise_floor_rms * 3 + rms) / 4;
+    } else if (rms < WAKE_WORD_VOICE_RMS_THRESHOLD) {
+        s_noise_floor_rms = (s_noise_floor_rms * 31 + rms) / 32;
+    }
     wake_word_update_gate_state(rms, chunk_ms);
 
     esp_mn_state_t state = s_multinet->detect(s_model_data, (int16_t *)pcm);
@@ -338,16 +402,17 @@ void wake_word_feed(const int16_t *pcm, int samples)
             float prob = result->prob[0];
             const char *recognized = result->string[0] ? result->string : "";
             const char *gate_reason = "not_wake_command";
+            float thr = (s_applied_threshold > 0.0f) ? s_applied_threshold : s_target_threshold;
             if (command_id == WAKE_WORD_COMMAND_ID && wake_word_gate_accepts(prob, &gate_reason)) {
-                ESP_LOGI(TAG, "*** WAKE WORD DETECTED! id=%d phrase=%d prob=%.3f rms=%d peak=%d voice=%dms pre_quiet=%dms text='%s' ***",
-                         command_id, phrase_id, prob, rms, s_voice_peak_rms, s_voice_run_ms,
+                ESP_LOGI(TAG, "*** WAKE WORD DETECTED! id=%d phrase=%d prob=%.3f thr=%.2f rms=%d peak=%d voice=%dms pre_quiet=%dms text='%s' ***",
+                         command_id, phrase_id, prob, thr, rms, s_voice_peak_rms, s_voice_run_ms,
                          s_pre_voice_quiet_ms, recognized);
                 /* 记录检测时刻的写入位置 */
                 s_ring_detect_pos = s_ring_write_pos;
                 s_detected = true;
             } else {
-                ESP_LOGI(TAG, "Wake word rejected: id=%d phrase=%d prob=%.3f rms=%d peak=%d voice=%dms pre_quiet=%dms reason=%s text='%s'",
-                         command_id, phrase_id, prob, rms, s_voice_peak_rms, s_voice_run_ms,
+                ESP_LOGI(TAG, "Wake word rejected: id=%d phrase=%d prob=%.3f thr=%.2f rms=%d peak=%d voice=%dms pre_quiet=%dms reason=%s text='%s'",
+                         command_id, phrase_id, prob, thr, rms, s_voice_peak_rms, s_voice_run_ms,
                          s_pre_voice_quiet_ms, gate_reason, recognized);
             }
         }
@@ -373,6 +438,7 @@ void wake_word_start(void)
     s_running = true;
     if (s_multinet && s_model_data) {
         s_multinet->clean(s_model_data);
+        wake_word_apply_threshold_if_needed();
     }
     /* 重置 ring buffer 状态 */
     s_ring_write_pos = 0;
